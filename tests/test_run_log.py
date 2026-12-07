@@ -27,7 +27,22 @@ def read(path):
 class SummaryTests(unittest.TestCase):
     def test_clean_run_is_ok(self):
         s = run_log.summarize({"items_sent": 2, "commands_handled": 1, "errors": []}, "success", "true")
-        self.assertEqual(s, {"result": "ok", "items_sent": 2, "commands_handled": 1, "error": ""})
+        self.assertEqual(s, {"result": "ok", "items_sent": 2, "commands_handled": 1, "error": "", "warning": ""})
+
+    def test_temporary_read_failure_is_a_warning_not_a_failure(self):
+        report = {"items_sent": 3, "commands_handled": 0, "errors": [], "warnings": ["TelegramNetworkError"]}
+        s = run_log.summarize(report, "success", "true")
+        self.assertEqual((s["result"], s["error"], s["warning"]), ("warn", "", "TelegramNetworkError"))
+
+    def test_real_error_beats_a_warning(self):
+        report = {"errors": ["TelegramError"], "warnings": ["TelegramNetworkError"]}
+        s = run_log.summarize(report, "failure", "true")
+        self.assertEqual((s["result"], s["error"]), ("fail", "TelegramError"))
+
+    def test_warning_row_shows_the_warning_name(self):
+        row = run_log.format_row(NOW, {"result": "warn", "items_sent": 2, "commands_handled": 0, "error": "",
+                                        "warning": "TelegramNetworkError"}, "")
+        self.assertEqual(row, "| 2026-12-07 12:35 | warn | 2 | 0 | warning: TelegramNetworkError | - |")
 
     def test_error_types_are_listed_once_and_sorted(self):
         report = {"items_sent": 0, "commands_handled": 0, "errors": ["TelegramError", "ValueError", "TelegramError"]}

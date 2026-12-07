@@ -53,12 +53,28 @@ class FakeTelegram:
         self.failing = set()
         self.webhook_url = ""  # empty means no web address is set (getUpdates works)
         self.webhook_error = ""  # Telegram's last delivery error for the web address, empty when none
+        self.faults = {}  # method -> list of faults for its next calls: "timeout", "network", "503", "401"
 
     def __call__(self, url, json=None, timeout=None):
         method = url.rsplit("/", 1)[-1]
         payload = json or {}
         self.calls.append((method, payload))
         resp = mock.Mock()
+        queue = self.faults.get(method)
+        if queue:
+            fault = queue.pop(0)
+            if fault == "timeout":
+                raise requests.Timeout("read timed out")
+            if fault == "network":
+                raise requests.ConnectionError("connection reset")
+            if fault == "503":
+                resp.status_code = 503
+                resp.json.side_effect = ValueError("not json")
+                return resp
+            if fault == "401":
+                resp.status_code = 401
+                resp.json.return_value = {"ok": False, "description": "Unauthorized"}
+                return resp
         if method in self.failing:
             resp.status_code = 400
             resp.json.return_value = {"ok": False, "description": "test failure"}
@@ -549,6 +565,125 @@ class MigrationAndRunTests(BotTestCase):
         self.assertEqual(len(self.tg.methods("sendMessage")), 5)
 
 
+class ReadRetryTests(BotTestCase):
+    """A temporary Telegram read failure is retried, then reported as a warning; a real failure stays a failure."""
+
+    def setUp(self):
+        super().setUp()
+        rss_bot.add_feed(self.conn, FEED_URL)
+        pause = mock.patch.object(rss_bot, "READ_PAUSE", 0)
+        pause.start()
+        self.addCleanup(pause.stop)
+
+    def run_check_with(self, raw=None):
+        report = rss_bot.new_report()
+        env = {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()):
+            code = rss_bot.run_check(self.conn, report)
+        return code, report
+
+    def test_read_that_fails_twice_then_succeeds(self):
+        self.tg.faults["getUpdates"] = ["network", "timeout"]
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(len(self.tg.methods("getUpdates")), 3)
+        self.assertEqual(report["commands_handled"], 1)
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "2")
+
+    def test_busy_telegram_503_is_tried_again(self):
+        self.tg.faults["getUpdates"] = ["503"]
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with()
+        self.assertEqual((code, report["errors"], report["warnings"]), (0, [], []))
+        self.assertEqual(len(self.tg.methods("getUpdates")), 2)
+        self.assertEqual(report["commands_handled"], 1)
+
+    def test_pause_is_taken_between_tries(self):
+        self.tg.faults["getUpdates"] = ["network", "network"]
+        with mock.patch.object(rss_bot, "READ_PAUSE", 3), mock.patch.object(rss_bot.time, "sleep") as sleep:
+            code, report = self.run_check_with()
+        self.assertEqual(code, 0)
+        pauses = [c.args[0] for c in sleep.call_args_list if c.args[0] == 3]
+        self.assertEqual(pauses, [3, 3])  # two pauses for three tries
+
+    def test_read_that_always_fails_is_a_warning_and_exit_0(self):
+        self.tg.faults["getUpdates"] = ["network"] * rss_bot.READ_ATTEMPTS
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["warnings"], ["TelegramNetworkError"])
+        self.assertEqual(len(self.tg.methods("getUpdates")), rss_bot.READ_ATTEMPTS)
+        # The feed checks still ran.
+        self.assertEqual(self.fetched, [FEED_URL])
+        self.assertEqual(report["items_sent"], 5)
+
+    def test_failed_read_does_not_move_the_offset(self):
+        rss_bot.set_state(self.conn, "update_offset", "5")
+        self.tg.faults["getUpdates"] = ["timeout"] * rss_bot.READ_ATTEMPTS
+        self.tg.updates = [msg_update(5, "/help")]
+        code, report = self.run_check_with()
+        self.assertEqual(code, 0)
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "5")
+        # The next run reads from the same place and handles the update.
+        code, report = self.run_check_with()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tg.methods("getUpdates")[-1]["offset"], 5)
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "6")
+        self.assertEqual(report["commands_handled"], 1)
+
+    def test_failed_web_address_check_is_retried_then_warned(self):
+        self.tg.faults["getWebhookInfo"] = ["network", "network"]
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with()
+        self.assertEqual((code, report["errors"]), (0, []))
+        self.assertEqual(report["commands_handled"], 1)  # the third try worked, so updates were read
+
+        self.tg.faults["getWebhookInfo"] = ["network"] * rss_bot.READ_ATTEMPTS
+        self.now += 10 * 60  # a new run, so the feed is due again
+        fetched_before = len(self.fetched)
+        updates_before = len(self.tg.methods("getUpdates"))
+        code, report = self.run_check_with()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["warnings"], ["TelegramNetworkError"])
+        self.assertEqual(len(self.tg.methods("getUpdates")), updates_before)  # no update read without the check
+        self.assertEqual(len(self.fetched), fetched_before + 1)  # the feed was still checked
+
+    def test_refused_token_is_still_a_failure_and_is_not_retried(self):
+        self.tg.faults["getUpdates"] = ["401"]
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"], ["TelegramError"])
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(len(self.tg.methods("getUpdates")), 1)
+        self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))
+
+    def test_warning_run_writes_report_without_token_or_address(self):
+        self.tg.faults["getUpdates"] = ["network"] * rss_bot.READ_ATTEMPTS
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "report.json")
+            env = {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}
+            db = os.path.join(folder, "bot.db")
+            setup = rss_bot.open_db(db)
+            rss_bot.add_feed(setup, FEED_URL)
+            setup.close()
+            with mock.patch.dict(os.environ, dict(env, RSS_BOT_REPORT=path), clear=True), \
+                    mock.patch.object(rss_bot, "DB_PATH", db), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rss_bot.main([]), 0)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(json.loads(text)["warnings"], ["TelegramNetworkError"])
+            self.assertNotIn(TOKEN, text)
+            self.assertNotIn("api.telegram.org", text)
+            self.assertNotIn(TOKEN, err.getvalue())
+            self.assertNotIn("api.telegram.org", err.getvalue())
+
+
 class ReliabilityTests(BotTestCase):
     def test_update_is_kept_until_its_reply_is_sent(self):
         self.tg.failing.add("sendMessage")
@@ -613,7 +748,7 @@ class ReliabilityTests(BotTestCase):
             self.assertEqual(self.run_main(path, env), 0)
             with open(path, encoding="utf-8") as f:
                 report = json.load(f)
-            self.assertEqual(report, {"items_sent": 5, "commands_handled": 0, "errors": []})
+            self.assertEqual(report, {"items_sent": 5, "commands_handled": 0, "errors": [], "warnings": []})
             with open(path, encoding="utf-8") as f:
                 self.assertNotIn(TOKEN, f.read())
 

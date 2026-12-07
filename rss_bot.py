@@ -56,6 +56,8 @@ MESSAGE_CHUNK = 3500       # longer menu texts are split, Telegram allows 4096 c
 FEED_MIN_INTERVAL = 8 * 60  # seconds: runs come every 5 minutes, but each feed is fetched about every 10 minutes
 MAX_UPDATE_ATTEMPTS = 3    # an update that keeps failing is dropped after this many runs, so it cannot block the rest
 UPDATE_ENV = "RSS_BOT_UPDATE"  # one Telegram update (JSON) passed in by the Worker for an instant run
+READ_ATTEMPTS = 3          # tries for one Telegram read (the web address check and getUpdates)
+READ_PAUSE = 3             # seconds between two tries of the same read
 
 log = logging.getLogger("rss_bot")
 
@@ -389,20 +391,50 @@ class TelegramError(Exception):
     pass
 
 
+class TelegramNetworkError(TelegramError):
+    """Telegram could not be reached in time, or it answered that it is busy (HTTP 429 or 5xx).
+
+    This is temporary: the read is tried again, and if it still fails the run reports a warning, not a failure.
+    """
+
+
 def telegram_call(token, method, payload):
     url = TELEGRAM_API.format(token=token, method=method)
     try:
         resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
     except requests.RequestException as exc:
         # Do not include the exception text: it can contain the request address with the token.
-        raise TelegramError(f"network error ({type(exc).__name__})")
+        raise TelegramNetworkError(f"network error ({type(exc).__name__})")
+    busy = resp.status_code == 429 or resp.status_code >= 500
     try:
         data = resp.json()
     except ValueError:
+        if busy:
+            raise TelegramNetworkError(f"Telegram is busy (status {resp.status_code})")
         raise TelegramError(f"unexpected answer from Telegram (status {resp.status_code})")
     if not data.get("ok"):
+        if busy:
+            raise TelegramNetworkError(f"Telegram is busy (status {resp.status_code})")
         raise TelegramError(f"Telegram refused the request: {data.get('description', resp.status_code)}")
     return data["result"]
+
+
+def telegram_read(token, method, payload):
+    """Call a Telegram method that only reads. A temporary failure is tried again after a short pause.
+
+    Only TelegramNetworkError is retried. A refusal (for example a wrong token, status 401) is raised at once.
+    The last error is raised when every try failed. Nothing is stored here, so a failed read moves nothing.
+    """
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        try:
+            return telegram_call(token, method, payload)
+        except TelegramNetworkError as exc:
+            if attempt == READ_ATTEMPTS:
+                raise
+            # Only the error type is logged, never the request address.
+            log.warning("Telegram did not answer (%s), try %d of %d. Trying again.",
+                        type(exc).__name__, attempt, READ_ATTEMPTS)
+            time.sleep(READ_PAUSE)
 
 
 def send_text(token, chat_id, text, html_mode=False, reply_markup=None):
@@ -910,7 +942,7 @@ def webhook_state(token):
     is_set: Telegram sends this bot's updates to a web address, so getUpdates is refused and skipped.
     failing: that address has a recorded delivery error, so the owner's messages are not being read.
     """
-    info = telegram_call(token, "getWebhookInfo", {})
+    info = telegram_read(token, "getWebhookInfo", {})
     if not isinstance(info, dict) or not info.get("url"):
         return False, False
     return True, bool(info.get("last_error_message") or info.get("last_error_date"))
@@ -937,7 +969,7 @@ def process_updates(conn, token, owner_id, report=None):
     """
     report = report if report is not None else new_report()
     offset = int(get_state(conn, "update_offset", "0"))
-    updates = telegram_call(
+    updates = telegram_read(
         token, "getUpdates",
         {"offset": offset, "timeout": 0, "allowed_updates": ["message", "callback_query"]},
     )
@@ -965,7 +997,7 @@ def process_updates(conn, token, owner_id, report=None):
 # ---------- run report (read by run_log.py in the workflow) ----------
 
 def new_report():
-    return {"items_sent": 0, "commands_handled": 0, "errors": []}
+    return {"items_sent": 0, "commands_handled": 0, "errors": [], "warnings": []}
 
 
 def write_report(report):
@@ -995,7 +1027,8 @@ def run_check(conn, report):
     - an update passed in RSS_BOT_UPDATE (an instant run started by the Worker): only that one is handled;
     - otherwise getUpdates, unless Telegram already delivers updates to a web address (then it is skipped).
 
-    Returns 0 when nothing went wrong, 1 when something did (recorded in report["errors"]), 2 without settings.
+    Returns 0 when nothing went wrong (a temporary read failure is only a warning in report["warnings"]),
+    1 when something did (recorded in report["errors"]), 2 without settings.
     """
     token, owner = read_settings()
     if token is None:
@@ -1029,6 +1062,12 @@ def run_check(conn, report):
                         log.error("Telegram reports a delivery error for the web address of this bot. "
                                   "Check the Worker connection (worker/README.md, step 5).")
                         report["errors"].append("WebhookFailing")
+        except TelegramNetworkError as exc:
+            # Temporary: the feed checks below still run, and the stored offset did not move, so the
+            # updates are read again on the next run.
+            log.warning("Could not read commands after %d tries (%s). The feed checks still run.",
+                        READ_ATTEMPTS, type(exc).__name__)
+            report["warnings"].append(type(exc).__name__)
         except TelegramError as exc:
             log.error("Could not read commands: %s", exc)
             report["errors"].append("TelegramError")

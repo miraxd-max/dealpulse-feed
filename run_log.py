@@ -35,19 +35,31 @@ ROW_START = re.compile(r"^\| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \|")
 
 
 def summarize(report, bot_outcome, secrets_ready):
-    """Turn the bot's report and the workflow's step results into one summary dict."""
+    """Turn the bot's report and the workflow's step results into one summary dict.
+
+    result is "fail" when something went wrong (errors), "warn" when only temporary problems happened
+    (warnings, for example a Telegram read that failed after every try), and "ok" otherwise.
+    """
     if secrets_ready == "false":
-        return {"result": "fail", "items_sent": 0, "commands_handled": 0, "error": "MissingSecrets"}
+        return {"result": "fail", "items_sent": 0, "commands_handled": 0, "error": "MissingSecrets", "warning": ""}
     if report is None:
-        return {"result": "fail", "items_sent": 0, "commands_handled": 0, "error": "RunStopped"}
+        return {"result": "fail", "items_sent": 0, "commands_handled": 0, "error": "RunStopped", "warning": ""}
     errors = sorted({clean_error(e) for e in report.get("errors", []) if clean_error(e)})
     if bot_outcome != "success" and not errors:
         errors = ["RunStopped"]
+    warnings = sorted({clean_error(w) for w in report.get("warnings", []) if clean_error(w)})
+    if errors:
+        result = "fail"
+    elif warnings:
+        result = "warn"
+    else:
+        result = "ok"
     return {
-        "result": "ok" if not errors else "fail",
+        "result": result,
         "items_sent": int(report.get("items_sent", 0)),
         "commands_handled": int(report.get("commands_handled", 0)),
         "error": ", ".join(errors),
+        "warning": ", ".join(warnings),
     }
 
 
@@ -63,7 +75,7 @@ def format_row(now, summary, run_url):
         result=summary["result"],
         items=summary["items_sent"],
         commands=summary["commands_handled"],
-        error=summary["error"] or "-",
+        error=summary["error"] or (f"warning: {summary['warning']}" if summary.get("warning") else "-"),
         run=run_cell,
     )
 
