@@ -904,10 +904,16 @@ def parse_update_input(raw):
     return update
 
 
-def webhook_is_set(token):
-    """True when Telegram sends this bot's updates to a web address. Then getUpdates is refused, so it is skipped."""
+def webhook_state(token):
+    """Return (is_set, failing).
+
+    is_set: Telegram sends this bot's updates to a web address, so getUpdates is refused and skipped.
+    failing: that address has a recorded delivery error, so the owner's messages are not being read.
+    """
     info = telegram_call(token, "getWebhookInfo", {})
-    return isinstance(info, dict) and bool(info.get("url"))
+    if not isinstance(info, dict) or not info.get("url"):
+        return False, False
+    return True, bool(info.get("last_error_message") or info.get("last_error_date"))
 
 
 def handle_dispatched_update(conn, token, owner_id, update, report):
@@ -1012,10 +1018,17 @@ def run_check(conn, report):
         try:
             if raw_update:
                 handle_dispatched_update(conn, token, owner, update, report)
-            elif webhook_is_set(token):
-                log.info("Telegram sends updates to a web address for this bot, so getUpdates is skipped.")
             else:
-                process_updates(conn, token, owner, report)
+                is_set, failing = webhook_state(token)
+                if not is_set:
+                    process_updates(conn, token, owner, report)
+                else:
+                    log.info("Telegram sends updates to a web address for this bot, so getUpdates is skipped.")
+                    if failing:
+                        # Not silent: the run is marked failed so the owner can see why nothing is being answered.
+                        log.error("Telegram reports a delivery error for the web address of this bot. "
+                                  "Check the Worker connection (worker/README.md, step 5).")
+                        report["errors"].append("WebhookFailing")
         except TelegramError as exc:
             log.error("Could not read commands: %s", exc)
             report["errors"].append("TelegramError")

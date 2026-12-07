@@ -52,6 +52,7 @@ class FakeTelegram:
         self.calls = []
         self.failing = set()
         self.webhook_url = ""  # empty means no web address is set (getUpdates works)
+        self.webhook_error = ""  # Telegram's last delivery error for the web address, empty when none
 
     def __call__(self, url, json=None, timeout=None):
         method = url.rsplit("/", 1)[-1]
@@ -67,7 +68,11 @@ class FakeTelegram:
             resp.json.return_value = {"ok": True, "result": pending}
         elif method == "getWebhookInfo":
             resp.status_code = 200
-            resp.json.return_value = {"ok": True, "result": {"url": self.webhook_url}}
+            info = {"url": self.webhook_url}
+            if self.webhook_error:
+                info["last_error_date"] = 1800000000
+                info["last_error_message"] = self.webhook_error
+            resp.json.return_value = {"ok": True, "result": info}
         else:
             resp.status_code = 200
             resp.json.return_value = {"ok": True, "result": {}}
@@ -730,6 +735,16 @@ class DispatchTests(BotTestCase):
         self.assertEqual(self.tg.methods("getUpdates"), [])
         self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))
         self.assertEqual(self.fetched, [FEED_URL])
+
+    def test_webhook_with_failing_delivery_is_reported_not_silent(self):
+        # Telegram keeps the web address set, so getUpdates stays refused; a green run here would hide it.
+        self.tg.webhook_url = "https://dealpulse-bot.example.workers.dev/"
+        self.tg.webhook_error = "Wrong response from the webhook: 403 Forbidden"
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with(None)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"], ["WebhookFailing"])
+        self.assertEqual(self.tg.methods("getUpdates"), [])
 
     def test_no_webhook_reads_updates_with_getupdates(self):
         self.tg.webhook_url = ""
