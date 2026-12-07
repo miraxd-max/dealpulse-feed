@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -537,6 +538,106 @@ class MigrationAndRunTests(BotTestCase):
         self.assertEqual(self.fetched, [FEED_URL])
         self.assertEqual(len(self.tg.methods("setMyCommands")), 1)
         self.assertEqual(len(self.tg.methods("sendMessage")), 5)
+
+
+class ReliabilityTests(BotTestCase):
+    def test_update_is_kept_until_its_reply_is_sent(self):
+        self.tg.failing.add("sendMessage")
+        self.run_updates(msg_update(1, "/help"))
+        self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))
+        self.tg.failing.clear()
+        report = rss_bot.new_report()
+        rss_bot.process_updates(self.conn, TOKEN, OWNER, report)
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "2")
+        self.assertEqual(report["commands_handled"], 1)
+        self.assertEqual(report["errors"], [])
+
+    def test_bad_update_is_dropped_after_repeated_failures_and_does_not_block_others(self):
+        self.tg.failing.add("sendMessage")
+        self.tg.updates = [msg_update(1, "/help"), msg_update(2, "/menu")]
+        for _ in range(rss_bot.MAX_UPDATE_ATTEMPTS):
+            rss_bot.process_updates(self.conn, TOKEN, OWNER)
+        # Update 1 was dropped on its last attempt, so the offset moved on to update 2.
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "2")
+        self.tg.failing.clear()
+        report = rss_bot.new_report()
+        rss_bot.process_updates(self.conn, TOKEN, OWNER, report)
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "3")
+        self.assertEqual(report["commands_handled"], 1)
+
+    def test_failed_update_keeps_the_rest_of_the_batch_for_next_run(self):
+        self.tg.failing.add("sendMessage")
+        self.tg.updates = [msg_update(1, "/help"), msg_update(2, "/help")]
+        report = rss_bot.new_report()
+        rss_bot.process_updates(self.conn, TOKEN, OWNER, report)
+        self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))
+        self.assertEqual(len(self.tg.methods("sendMessage")), 1)  # update 2 was not tried in this run
+        self.assertEqual(report["errors"], ["TelegramError"])
+
+    def test_feed_is_fetched_at_most_every_eight_minutes(self):
+        self.assertTrue(rss_bot.feed_is_due(self.conn, FEED_URL))
+        rss_bot.set_state(self.conn, rss_bot.fetch_key(FEED_URL), str(self.now))
+        self.now += 5 * 60
+        self.assertFalse(rss_bot.feed_is_due(self.conn, FEED_URL))
+        self.now += 5 * 60
+        self.assertTrue(rss_bot.feed_is_due(self.conn, FEED_URL))
+
+    def run_main(self, path, env):
+        """Run the normal check once against one saved database that lasts for the whole test."""
+        if not hasattr(self, "db_path"):
+            folder = tempfile.mkdtemp()
+            self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
+            self.db_path = os.path.join(folder, "bot.db")
+            setup = rss_bot.open_db(self.db_path)
+            rss_bot.add_feed(setup, FEED_URL)
+            setup.close()
+        full_env = dict(env, RSS_BOT_REPORT=path)
+        with mock.patch.dict(os.environ, full_env, clear=True), \
+                mock.patch.object(rss_bot, "DB_PATH", self.db_path), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return rss_bot.main([])
+
+    def test_report_counts_sent_items_and_is_written_without_secrets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "report.json")
+            env = {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}
+            self.assertEqual(self.run_main(path, env), 0)
+            with open(path, encoding="utf-8") as f:
+                report = json.load(f)
+            self.assertEqual(report, {"items_sent": 5, "commands_handled": 0, "errors": []})
+            with open(path, encoding="utf-8") as f:
+                self.assertNotIn(TOKEN, f.read())
+
+    def test_second_run_within_the_window_does_not_fetch_the_feed(self):
+        env = {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}
+        path = os.path.join(tempfile.mkdtemp(), "report.json")
+        self.assertEqual(self.run_main(path, env), 0)
+        self.assertEqual(self.fetched, [FEED_URL])
+        self.now += 5 * 60
+        self.assertEqual(self.run_main(path, env), 0)
+        self.assertEqual(self.fetched, [FEED_URL])  # too soon: skipped
+        self.now += 5 * 60
+        self.assertEqual(self.run_main(path, env), 0)
+        self.assertEqual(self.fetched, [FEED_URL, FEED_URL])
+
+    def test_missing_settings_are_reported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "report.json")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.run_main(path, {}), 2)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["errors"], ["MissingSettings"])
+
+    def test_unexpected_crash_is_reported_by_type_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "report.json")
+            env = {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}
+            with mock.patch.object(rss_bot, "process_updates", side_effect=ValueError("secret-detail")):
+                self.assertEqual(self.run_main(path, env), 1)
+            with open(path, encoding="utf-8") as f:
+                report = json.load(f)
+            self.assertIn("ValueError", report["errors"])
+            self.assertNotIn("secret-detail", json.dumps(report))
 
 
 if __name__ == "__main__":

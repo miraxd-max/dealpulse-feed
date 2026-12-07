@@ -1,12 +1,13 @@
-name: RSS check every 10 minutes
+name: RSS check every 5 minutes
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
+# Write access is only used to commit the run log (status/) back to main.
 permissions:
-  contents: read
+  contents: write
 
 # Runs never overlap. A run that starts while another is going waits its turn.
 concurrency:
@@ -27,6 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 20
 
       - name: Check that the two secrets are set
         id: secrets
@@ -64,7 +66,11 @@ jobs:
             rss-bot-state-
 
       - name: Run the check once
+        id: bot
         if: steps.secrets.outputs.ready == 'true'
+        env:
+          # The bot writes a short summary of this run here; the run log step reads it.
+          RSS_BOT_REPORT: ${{ runner.temp }}/run-report.json
         run: python rss_bot.py
 
       - name: Save state for the next run
@@ -73,3 +79,43 @@ jobs:
         with:
           path: state/bot_data.db
           key: rss-bot-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Write the run log
+        if: always()
+        env:
+          RSS_BOT_REPORT: ${{ runner.temp }}/run-report.json
+          BOT_OUTCOME: ${{ steps.bot.outcome }}
+          SECRETS_READY: ${{ steps.secrets.outputs.ready }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 run_log.py --report "$RSS_BOT_REPORT" --bot-outcome "$BOT_OUTCOME" \
+            --secrets-ready "$SECRETS_READY" --run-url "$RUN_URL"
+
+      - name: Commit the run log to main
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          git add -- status/run-log.md status/last-run.json
+          if git diff --cached --quiet; then
+            echo "The run log did not change, so there is nothing to commit."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "Update bot run log [skip ci]"
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          for attempt in 1 2 3; do
+            if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" \
+                push origin HEAD:main; then
+              echo "The run log was committed to main."
+              exit 0
+            fi
+            echo "The push was refused, probably because main moved on. Fetching and retrying ($attempt of 3)."
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" fetch origin main
+            git rebase origin/main || { git rebase --abort; break; }
+            sleep 5
+          done
+          echo "::error::The run log could not be pushed to main after 3 tries."
+          exit 1

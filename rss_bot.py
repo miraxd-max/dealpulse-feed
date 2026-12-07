@@ -53,6 +53,8 @@ SEND_PAUSE = 1.0           # seconds between messages, to stay well under Telegr
 FLOW_TTL = 30 * 60         # seconds: a button step with no reply for this long expires
 NAME_LIMIT = 60            # characters allowed in a feed's display name
 MESSAGE_CHUNK = 3500       # longer menu texts are split, Telegram allows 4096 characters
+FEED_MIN_INTERVAL = 8 * 60  # seconds: runs come every 5 minutes, but each feed is fetched about every 10 minutes
+MAX_UPDATE_ATTEMPTS = 3    # an update that keeps failing is dropped after this many runs, so it cannot block the rest
 
 log = logging.getLogger("rss_bot")
 
@@ -178,6 +180,21 @@ def get_state(conn, name, default=None):
 def set_state(conn, name, value):
     conn.execute("INSERT OR REPLACE INTO state (name, value) VALUES (?, ?)", (name, value))
     conn.commit()
+
+
+def delete_state(conn, name):
+    conn.execute("DELETE FROM state WHERE name = ?", (name,))
+    conn.commit()
+
+
+def fetch_key(url):
+    return f"fetch_at:{url}"
+
+
+def feed_is_due(conn, url):
+    """True when this feed was not fetched in the last FEED_MIN_INTERVAL seconds (or never)."""
+    last = get_state(conn, fetch_key(url))
+    return last is None or clock() - float(last) >= FEED_MIN_INTERVAL
 
 
 # ---------- button steps (kept per chat in the state table) ----------
@@ -428,8 +445,11 @@ def sync_bot_commands(conn, token):
 
 # ---------- feed checks ----------
 
-def check_feed(conn, url, send, dry_run=False):
-    """Send the new items of one feed. Returns the number of items sent (or that would be sent)."""
+def check_feed(conn, url, send, dry_run=False, problems=None):
+    """Send the new items of one feed. Returns the number of items sent (or that would be sent).
+
+    When a send fails, the item is kept for the next run and "TelegramError" is added to problems (if given).
+    """
     parsed = fetch_feed(url)
     if parsed is None:
         return 0
@@ -467,6 +487,8 @@ def check_feed(conn, url, send, dry_run=False):
             send(message)
         except TelegramError as exc:
             log.error("Could not send an item from %s: %s", url, exc)
+            if problems is not None:
+                problems.append("TelegramError")
             continue
         mark_sent(conn, url, key)
         sent += 1
@@ -770,14 +792,11 @@ def split_message(text, limit=MESSAGE_CHUNK):
 
 
 def send_reply(token, chat_id, reply):
+    """Send the reply in parts. A failed part raises TelegramError, so the update is tried again next run."""
     parts = split_message(reply.text)
     for i, part in enumerate(parts):
         markup = reply.markup if i == len(parts) - 1 else None
-        try:
-            send_text(token, chat_id, part, html_mode=reply.html, reply_markup=markup)
-        except TelegramError as exc:
-            log.error("Could not send a reply: %s", exc)
-            return
+        send_text(token, chat_id, part, html_mode=reply.html, reply_markup=markup)
         time.sleep(SEND_PAUSE)
 
 
@@ -849,22 +868,60 @@ def handle_callback(conn, token, owner_id, query):
     show(token, owner_id, message.get("message_id"), reply)
 
 
-def process_updates(conn, token, owner_id):
+def failure_key(update_id):
+    return f"update_failures:{update_id}"
+
+
+def process_updates(conn, token, owner_id, report=None):
+    """Handle the owner's new updates, in order.
+
+    The stored offset moves past an update only after it was handled, so nothing is lost when a
+    handle fails. A failed update and the rest of this batch wait for the next run. After
+    MAX_UPDATE_ATTEMPTS failed runs the update is dropped, so one bad update cannot block the others.
+    """
+    report = report if report is not None else new_report()
     offset = int(get_state(conn, "update_offset", "0"))
     updates = telegram_call(
         token, "getUpdates",
         {"offset": offset, "timeout": 0, "allowed_updates": ["message", "callback_query"]},
     )
     for update in updates:
-        # The offset is stored before the update is handled, so an update is never handled twice.
-        set_state(conn, "update_offset", str(update["update_id"] + 1))
+        update_id = update["update_id"]
+        handled = True
         try:
             if update.get("callback_query"):
                 handle_callback(conn, token, owner_id, update["callback_query"])
             elif update.get("message"):
                 handle_message(conn, token, owner_id, update["message"])
-        except Exception:
-            log.exception("An update could not be handled.")
+        except Exception as exc:
+            handled = False
+            report["errors"].append(type(exc).__name__)
+            failures = int(get_state(conn, failure_key(update_id), "0")) + 1
+            if failures < MAX_UPDATE_ATTEMPTS:
+                set_state(conn, failure_key(update_id), str(failures))
+                log.error("An update could not be handled (attempt %d of %d). It will be tried again next run.",
+                          failures, MAX_UPDATE_ATTEMPTS)
+                return
+            log.error("An update failed %d times and is dropped so that the others can be handled.", failures)
+        delete_state(conn, failure_key(update_id))
+        set_state(conn, "update_offset", str(update_id + 1))
+        if handled:
+            report["commands_handled"] += 1
+
+
+# ---------- run report (read by run_log.py in the workflow) ----------
+
+def new_report():
+    return {"items_sent": 0, "commands_handled": 0, "errors": []}
+
+
+def write_report(report):
+    """Write the run summary to the file named in RSS_BOT_REPORT. Only type names of errors are stored."""
+    path = os.environ.get("RSS_BOT_REPORT", "").strip()
+    if not path:
+        return
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(report, f)
 
 
 # ---------- entry point ----------
@@ -876,6 +933,40 @@ def read_settings():
         print("Set TELEGRAM_BOT_TOKEN and OWNER_CHAT_ID first. See README.md.", file=sys.stderr)
         return None, None
     return token, owner
+
+
+def run_check(conn, report):
+    """The normal run: read the owner's updates, then send the new items of each due feed.
+
+    Returns 0 when nothing went wrong, 1 when something did (recorded in report["errors"]), 2 without settings.
+    """
+    token, owner = read_settings()
+    if token is None:
+        report["errors"].append("MissingSettings")
+        return 2
+
+    try:
+        sync_bot_commands(conn, token)
+    except TelegramError as exc:
+        log.error("Could not update the / command list: %s", exc)
+        report["errors"].append("TelegramError")
+
+    try:
+        process_updates(conn, token, owner, report)
+    except TelegramError as exc:
+        log.error("Could not read commands: %s", exc)
+        report["errors"].append("TelegramError")
+
+    for url in list_feeds(conn, active_only=True):
+        if not feed_is_due(conn, url):
+            continue
+        set_state(conn, fetch_key(url), str(clock()))
+        report["items_sent"] += check_feed(
+            conn, url,
+            send=lambda text: send_text(token, owner, text, html_mode=True),
+            problems=report["errors"],
+        )
+    return 1 if report["errors"] else 0
 
 
 def main(argv=None):
@@ -900,23 +991,16 @@ def main(argv=None):
             check_feed(conn, url, send=None, dry_run=True)
         return 0
 
-    token, owner = read_settings()
-    if token is None:
-        return 2
-
+    report = new_report()
     try:
-        sync_bot_commands(conn, token)
-    except TelegramError as exc:
-        log.error("Could not update the / command list: %s", exc)
-
-    try:
-        process_updates(conn, token, owner)
-    except TelegramError as exc:
-        log.error("Could not read commands: %s", exc)
-
-    for url in list_feeds(conn, active_only=True):
-        check_feed(conn, url, send=lambda text: send_text(token, owner, text, html_mode=True))
-    return 0
+        return run_check(conn, report)
+    except Exception as exc:
+        # Only the type of the error is kept: its message can contain addresses.
+        report["errors"].append(type(exc).__name__)
+        log.error("The check stopped early because of an unexpected %s.", type(exc).__name__)
+        return 1
+    finally:
+        write_report(report)
 
 
 if __name__ == "__main__":
