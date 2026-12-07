@@ -1,9 +1,12 @@
-"""RSS to Telegram bot: sends new feed items to the owner in English.
+"""RSS to Telegram bot: sends new feed items to the owner in English, and runs the owner's menu.
 
-Each run does three things:
-1. Reads new commands sent to the bot by the owner (/add, /list, /remove, /help).
-2. Checks every saved feed and finds items that were not sent before.
-3. Translates the title and short description to English and sends them,
+Each run does four things:
+1. Reads what the owner sent since the last run: button taps, commands (/menu, /add, /edit,
+   /delete, /list, /remove, /help, /cancel) and the replies that a button step asks for
+   (a feed link, a new name).
+2. Keeps the Telegram "/" command list up to date.
+3. Checks every active (not paused) saved feed and finds items that were not sent before.
+4. Translates the title and short description to English and sends them,
    with the original link under them.
 
 Usage:
@@ -15,6 +18,7 @@ Usage:
 import argparse
 import hashlib
 import html
+import json
 import logging
 import os
 import re
@@ -23,6 +27,7 @@ import sys
 import time
 import urllib.parse
 import urllib.robotparser
+from collections import namedtuple
 from datetime import datetime, timezone
 
 import feedparser
@@ -41,10 +46,13 @@ MYMEMORY_URL = "https://api.mymemory.translated.net/get"
 HTTP_TIMEOUT = 20
 MAX_FEED_BYTES = 5 * 1024 * 1024
 MAX_NEW_PER_FEED = 10      # items sent per feed per run; the rest waits for the next run
-FIRST_CHECK_LIMIT = 5      # a newly added feed sends only its newest items at first
+FIRST_CHECK_LIMIT = 5      # a newly added (or resumed) feed sends only its newest items at first
 TITLE_LIMIT = 200
 DESCRIPTION_LIMIT = 300
 SEND_PAUSE = 1.0           # seconds between messages, to stay well under Telegram's limits
+FLOW_TTL = 30 * 60         # seconds: a button step with no reply for this long expires
+NAME_LIMIT = 60            # characters allowed in a feed's display name
+MESSAGE_CHUNK = 3500       # longer menu texts are split, Telegram allows 4096 characters
 
 log = logging.getLogger("rss_bot")
 
@@ -55,7 +63,9 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS feeds (
     url TEXT PRIMARY KEY,
     added_at TEXT NOT NULL,
-    last_checked TEXT
+    last_checked TEXT,
+    name TEXT,
+    paused INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sent_items (
     feed_url TEXT NOT NULL,
@@ -74,14 +84,39 @@ def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def clock():
+    return time.time()
+
+
 def open_db(path):
     conn = sqlite3.connect(path)
     conn.executescript(SCHEMA)
+    migrate(conn)
     return conn
 
 
-def list_feeds(conn):
-    return [row[0] for row in conn.execute("SELECT url FROM feeds ORDER BY added_at, url")]
+def migrate(conn):
+    """Add the columns that older saved databases do not have. Existing feeds keep their data."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(feeds)")}
+    if "name" not in columns:
+        conn.execute("ALTER TABLE feeds ADD COLUMN name TEXT")
+    if "paused" not in columns:
+        conn.execute("ALTER TABLE feeds ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+    conn.commit()
+
+
+def list_feeds(conn, active_only=False):
+    sql = "SELECT url FROM feeds"
+    if active_only:
+        sql += " WHERE paused = 0"
+    sql += " ORDER BY added_at, url"
+    return [row[0] for row in conn.execute(sql)]
+
+
+def feed_details(conn):
+    """Return (url, name, paused) for every saved feed, in the same order as list_feeds."""
+    rows = conn.execute("SELECT url, name, paused FROM feeds ORDER BY added_at, url")
+    return [(url, name, bool(paused)) for url, name, paused in rows]
 
 
 def add_feed(conn, url):
@@ -97,6 +132,20 @@ def remove_feed(conn, url):
     conn.execute("DELETE FROM sent_items WHERE feed_url = ?", (url,))
     conn.commit()
     return cur.rowcount == 1
+
+
+def set_feed_name(conn, url, name):
+    conn.execute("UPDATE feeds SET name = ? WHERE url = ?", (name, url))
+    conn.commit()
+
+
+def set_feed_paused(conn, url, paused):
+    if paused:
+        conn.execute("UPDATE feeds SET paused = 1 WHERE url = ?", (url,))
+    else:
+        # Resuming starts the gentle first check again: the newest items are sent, older ones are marked as seen.
+        conn.execute("UPDATE feeds SET paused = 0, last_checked = NULL WHERE url = ?", (url,))
+    conn.commit()
 
 
 def feed_last_checked(conn, url):
@@ -129,6 +178,51 @@ def get_state(conn, name, default=None):
 def set_state(conn, name, value):
     conn.execute("INSERT OR REPLACE INTO state (name, value) VALUES (?, ?)", (name, value))
     conn.commit()
+
+
+# ---------- button steps (kept per chat in the state table) ----------
+
+def flow_key(chat_id):
+    return f"flow:{chat_id}"
+
+
+def start_flow(conn, chat_id, step, feed=None):
+    """Open a step that waits for the owner's next text message."""
+    set_state(conn, flow_key(chat_id), json.dumps({"step": step, "feed": feed, "at": clock()}))
+
+
+def clear_flow(conn, chat_id):
+    conn.execute("DELETE FROM state WHERE name = ?", (flow_key(chat_id),))
+    conn.commit()
+
+
+def load_flow(conn, chat_id):
+    """Return (flow, expired). flow is None when no step is open or the open step has expired."""
+    raw = get_state(conn, flow_key(chat_id))
+    if not raw:
+        return None, False
+    flow = json.loads(raw)
+    if clock() - flow["at"] > FLOW_TTL:
+        clear_flow(conn, chat_id)
+        return None, True
+    return flow, False
+
+
+def feed_token(url):
+    """A short id that fits in a button (Telegram allows 64 bytes), so links never go into button data."""
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+
+
+def find_feed(conn, token):
+    """Return (url, name, paused) for the feed with this button id, or None when it is not saved."""
+    for url, name, paused in feed_details(conn):
+        if feed_token(url) == token:
+            return url, name, paused
+    return None
+
+
+def feed_label(url, name):
+    return name or urllib.parse.urlsplit(url).netloc or url
 
 
 # ---------- reading feeds ----------
@@ -293,7 +387,7 @@ def telegram_call(token, method, payload):
     return data["result"]
 
 
-def send_text(token, chat_id, text, html_mode=False):
+def send_text(token, chat_id, text, html_mode=False, reply_markup=None):
     payload = {
         "chat_id": chat_id,
         "text": text,
@@ -301,7 +395,35 @@ def send_text(token, chat_id, text, html_mode=False):
     }
     if html_mode:
         payload["parse_mode"] = "HTML"
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     telegram_call(token, "sendMessage", payload)
+
+
+def answer_callback(token, callback_id):
+    """Stop the loading mark on a button. Telegram may refuse a late answer; the caller copes with that."""
+    telegram_call(token, "answerCallbackQuery", {"callback_query_id": callback_id})
+
+
+BOT_COMMANDS = [
+    {"command": "menu", "description": "Open the menu with buttons"},
+    {"command": "add", "description": "Add an RSS or Atom feed"},
+    {"command": "edit", "description": "Rename a feed, or pause and resume it"},
+    {"command": "delete", "description": "Delete a feed (asks you to confirm)"},
+    {"command": "list", "description": "Show my feeds and their status"},
+    {"command": "remove", "description": "Stop a feed by its link"},
+    {"command": "cancel", "description": "Stop the step you are in"},
+    {"command": "help", "description": "How the bot works"},
+]
+
+
+def sync_bot_commands(conn, token):
+    """Set the "/" command list only when it changed, so runs do not repeat the call."""
+    digest = hashlib.sha256(json.dumps(BOT_COMMANDS, sort_keys=True).encode("utf-8")).hexdigest()
+    if get_state(conn, "commands_hash") == digest:
+        return
+    telegram_call(token, "setMyCommands", {"commands": BOT_COMMANDS})
+    set_state(conn, "commands_hash", digest)
 
 
 # ---------- feed checks ----------
@@ -356,79 +478,393 @@ def check_feed(conn, url, send, dry_run=False):
     return sent
 
 
-# ---------- commands ----------
+# ---------- menus and replies ----------
+
+Reply = namedtuple("Reply", ["text", "markup", "html"], defaults=(None, False))
+
+
+def plain(text, markup=None):
+    return Reply(text, markup, False)
+
+
+def screen(text, markup=None):
+    """A reply whose text is HTML: every name and link in it must be escaped first."""
+    return Reply(text, markup, True)
+
+
+def button(label, data):
+    return {"text": label, "callback_data": data}
+
+
+def keyboard(rows):
+    return {"inline_keyboard": rows}
+
+
+MENU_MARKUP = keyboard([
+    [button("Add feed", "add"), button("Edit feed", "edit")],
+    [button("Delete feed", "del"), button("My subscriptions", "subs")],
+    [button("Help", "help")],
+])
+BACK_MARKUP = keyboard([[button("Back to menu", "menu")]])
+CANCEL_MARKUP = keyboard([[button("Cancel", "cancel")]])
+
+MENU_TEXT = (
+    "DealPulse Feed menu\n\n"
+    "Choose what you want to do. Button replies come at the next check, within about 10 minutes."
+)
+ADD_PROMPT = (
+    "Send me the RSS or Atom link of the feed you want to add. It must start with https://\n"
+    "I will check that it can be read before I save it."
+)
+NAME_PROMPT = f"Send the new display name for this feed (1 to {NAME_LIMIT} characters)."
+NOT_A_LINK = "That does not look like a web link. It should start with https://. Send another link, or press Cancel."
+NOT_A_FEED = (
+    "I could not read a feed at that link, so I did not save it. "
+    "Check that it opens as a feed in a browser. Send another link, or press Cancel."
+)
+EXPIRED_TEXT = "That step expired because there was no reply for 30 minutes. Start again from the menu."
+GENERIC_ERROR = "Something went wrong with that action. Please try again later."
 
 HELP_TEXT = (
-    "Commands:\n"
-    "/add <link> - save an RSS feed link\n"
-    "/list - show the saved feeds\n"
-    "/remove <link> - stop a feed\n"
+    "DealPulse Feed help\n\n"
+    "Use the menu buttons, or type a command:\n"
+    "/menu - open the menu\n"
+    "/add <link> - add an RSS or Atom feed (or send /add alone, then the link)\n"
+    "/edit - rename a feed, or pause and resume it\n"
+    "/delete - delete a feed (you confirm first)\n"
+    "/list - show the saved feeds and their status\n"
+    "/remove <link> - stop a feed by its link\n"
+    "/cancel - stop the step you are in\n"
     "/help - show this message\n\n"
-    "New items are checked once an hour, so a new feed starts sending within the hour."
+    "How it works: the bot checks active feeds every 10 minutes and sends each new item once, "
+    "translated to English when possible, with the original link. Paused feeds are not checked.\n\n"
+    "Button taps and commands are read at the next check, so a reply can take up to about 10 minutes. "
+    "A step with no reply for 30 minutes expires."
 )
 
 
-def handle_command(conn, text):
-    """Return the reply text for one command from the owner."""
+def gone_reply():
+    return plain("That feed is no longer saved.", BACK_MARKUP)
+
+
+def feed_list_reply(conn, action, prompt, empty_text):
+    details = feed_details(conn)
+    if not details:
+        return screen(empty_text, BACK_MARKUP)
+    rows = []
+    for url, name, paused in details:
+        label = shorten(feed_label(url, name), 40) + (" (paused)" if paused else "")
+        rows.append([button(label, f"{action}:{feed_token(url)}")])
+    rows.append([button("Back to menu", "menu")])
+    return screen(prompt, keyboard(rows))
+
+
+def feed_screen(conn, token, note=""):
+    found = find_feed(conn, token)
+    if found is None:
+        return gone_reply()
+    url, name, paused = found
+    status = "paused" if paused else "active"
+    toggle = button("Resume", "ep:" + token) if paused else button("Pause", "ep:" + token)
+    text = (note + "\n\n" if note else "") + (
+        f"<b>{html.escape(feed_label(url, name))}</b>\nStatus: {status}\n{html.escape(url)}\n\n"
+        "What do you want to change?"
+    )
+    return screen(text, keyboard([[button("Change name", "en:" + token), toggle], [button("Back to menu", "menu")]]))
+
+
+def delete_confirm_reply(conn, token):
+    found = find_feed(conn, token)
+    if found is None:
+        return gone_reply()
+    url, name, _ = found
+    text = (
+        "Delete this feed?\n"
+        f"<b>{html.escape(feed_label(url, name))}</b>\n{html.escape(url)}\n\n"
+        "Nothing is deleted until you press Yes, delete."
+    )
+    return screen(text, keyboard([[button("Yes, delete", "dy:" + token), button("Cancel", "cancel")]]))
+
+
+def subscriptions_reply(conn):
+    details = feed_details(conn)
+    if not details:
+        return screen("No feeds are saved yet. Open Add feed to save one.", BACK_MARKUP)
+    entries = []
+    for i, (url, name, paused) in enumerate(details, 1):
+        status = "paused" if paused else "active"
+        entries.append(f"{i}. <b>{html.escape(feed_label(url, name))}</b> - {status}\n{html.escape(url)}")
+    text = f"<b>My subscriptions</b> ({len(details)})\n\n" + "\n\n".join(entries)
+    return screen(text, BACK_MARKUP)
+
+
+def add_step(conn, chat_id, text):
+    """Check a link sent in the add step (from the Add feed button or /add). The step stays open on failure."""
+    parts = text.split()
+    url = parts[0] if parts else ""
+    if not url.startswith(("http://", "https://")) or len(url) > 500:
+        done, reply = False, plain(NOT_A_LINK, CANCEL_MARKUP)
+    elif url in list_feeds(conn):
+        done, reply = True, plain("This feed is already saved.", BACK_MARKUP)
+    elif fetch_feed(url) is None:
+        done, reply = False, plain(NOT_A_FEED, CANCEL_MARKUP)
+    else:
+        add_feed(conn, url)
+        done = True
+        reply = screen(
+            f"Saved: {html.escape(url)}\nThe next check (within 10 minutes) will send its newest items.",
+            BACK_MARKUP,
+        )
+    if done:
+        clear_flow(conn, chat_id)
+    else:
+        start_flow(conn, chat_id, "await_link")
+    return reply
+
+
+def name_step(conn, chat_id, flow, text):
+    found = find_feed(conn, flow.get("feed") or "")
+    if found is None:
+        clear_flow(conn, chat_id)
+        return gone_reply()
+    name = " ".join(text.split())
+    if not name or len(name) > NAME_LIMIT:
+        start_flow(conn, chat_id, "await_name", feed=flow.get("feed"))
+        return plain(f"Send a name of 1 to {NAME_LIMIT} characters, or press Cancel.", CANCEL_MARKUP)
+    set_feed_name(conn, found[0], name)
+    clear_flow(conn, chat_id)
+    return screen(f"Name saved: <b>{html.escape(name)}</b>", BACK_MARKUP)
+
+
+def flow_reply(conn, chat_id, flow, text):
+    if flow.get("step") == "await_link":
+        return add_step(conn, chat_id, text)
+    if flow.get("step") == "await_name":
+        return name_step(conn, chat_id, flow, text)
+    clear_flow(conn, chat_id)
+    return screen(MENU_TEXT, MENU_MARKUP)
+
+
+def command_reply(conn, chat_id, text):
+    """Return the Reply for one command from the owner."""
     parts = text.split(maxsplit=1)
     command = parts[0].split("@")[0].lower()
     argument = parts[1].strip() if len(parts) > 1 else ""
 
-    if command in ("/start", "/help"):
-        return HELP_TEXT
+    if command in ("/start", "/menu"):
+        return screen(MENU_TEXT, MENU_MARKUP)
+
+    if command == "/help":
+        return plain(HELP_TEXT)
+
+    if command == "/cancel":
+        return plain("Stopped. Send /menu to open the menu.", BACK_MARKUP)
 
     if command == "/list":
-        feeds = list_feeds(conn)
-        if not feeds:
-            return "No feeds are saved yet. Use /add <link> to add one."
-        return "Saved feeds:\n" + "\n".join(f"{i}. {url}" for i, url in enumerate(feeds, 1))
+        details = feed_details(conn)
+        if not details:
+            return plain("No feeds are saved yet. Use /add <link> to add one.")
+        lines = []
+        for i, (url, name, paused) in enumerate(details, 1):
+            prefix = f"{name}: " if name else ""
+            lines.append(f"{i}. {prefix}{url}" + (" (paused)" if paused else ""))
+        return plain("Saved feeds:\n" + "\n".join(lines))
 
     if command == "/add":
         if not argument:
-            return "Please send the link after the command, for example: /add https://example.com/rss.xml"
-        url = argument.split()[0]
-        if not url.startswith(("http://", "https://")) or len(url) > 500:
-            return "That does not look like a web link. It should start with https://"
-        if url in list_feeds(conn):
-            return "This feed is already saved."
-        if fetch_feed(url) is None:
-            return "I could not read a feed at that link, so I did not save it. Check that it opens as a feed in a browser."
-        add_feed(conn, url)
-        return "Saved. The next check (within the hour) will send its newest items."
+            start_flow(conn, chat_id, "await_link")
+            return plain("Please send the link you want to add, for example: https://example.com/rss.xml\n"
+                         "I will check that it can be read before I save it.", CANCEL_MARKUP)
+        return add_step(conn, chat_id, argument)
+
+    if command == "/edit":
+        return feed_list_reply(conn, "e", "Choose a feed to edit.", "No feeds are saved yet. Use /add first.")
+
+    if command == "/delete":
+        return feed_list_reply(conn, "d", "Choose a feed to delete. Nothing is deleted until you confirm.",
+                               "No feeds are saved yet.")
 
     if command == "/remove":
         if not argument:
-            return "Please send the link after the command, for example: /remove https://example.com/rss.xml"
+            return plain("Please send the link after the command, for example: /remove https://example.com/rss.xml")
         url = argument.split()[0]
-        if remove_feed(conn, url):
-            return "Removed. I will not check this feed any more."
-        return "That feed is not in the list. Use /list to see the saved feeds."
+        if find_feed(conn, feed_token(url)) is None and url not in list_feeds(conn):
+            return plain("That feed is not in the list. Use /list to see the saved feeds.")
+        remove_feed(conn, url)
+        return plain("Removed. I will not check this feed any more.")
 
-    return "I do not know that command. Send /help to see the list."
+    return plain("I do not know that command. Send /help to see the list.")
 
 
-def process_commands(conn, token, owner_id):
+def handle_command(conn, text, chat_id="owner"):
+    """Return the reply text for one command (used by the text commands and by tests)."""
+    return command_reply(conn, chat_id, text).text
+
+
+def callback_reply(conn, chat_id, data):
+    """Return the Reply for one button tap."""
+    if data == "menu":
+        return screen(MENU_TEXT, MENU_MARKUP)
+    if data == "cancel":
+        clear_flow(conn, chat_id)
+        return screen("Cancelled.\n\n" + MENU_TEXT, MENU_MARKUP)
+    if data == "add":
+        start_flow(conn, chat_id, "await_link")
+        return screen(ADD_PROMPT, CANCEL_MARKUP)
+    if data == "edit":
+        return feed_list_reply(conn, "e", "Choose a feed to edit.", "No feeds are saved yet. Use Add feed first.")
+    if data == "del":
+        return feed_list_reply(conn, "d", "Choose a feed to delete. Nothing is deleted until you confirm.",
+                               "No feeds are saved yet.")
+    if data == "subs":
+        return subscriptions_reply(conn)
+    if data == "help":
+        return screen(html.escape(HELP_TEXT), BACK_MARKUP)
+
+    action, _, token = data.partition(":")
+    if action == "e":
+        return feed_screen(conn, token)
+    if action == "en":
+        if find_feed(conn, token) is None:
+            return gone_reply()
+        start_flow(conn, chat_id, "await_name", feed=token)
+        return screen(NAME_PROMPT, CANCEL_MARKUP)
+    if action == "ep":
+        found = find_feed(conn, token)
+        if found is None:
+            return gone_reply()
+        url, _, paused = found
+        set_feed_paused(conn, url, not paused)
+        note = ("Resumed. The next check sends the newest items." if paused
+                else "Paused. This feed will not be checked until you resume it.")
+        return feed_screen(conn, token, note)
+    if action == "d":
+        return delete_confirm_reply(conn, token)
+    if action == "dy":
+        found = find_feed(conn, token)
+        if found is None:
+            return gone_reply()
+        url, name, _ = found
+        remove_feed(conn, url)
+        return screen(
+            f"Deleted: <b>{html.escape(feed_label(url, name))}</b>. I will not check this feed any more.",
+            BACK_MARKUP,
+        )
+    return screen(MENU_TEXT, MENU_MARKUP)
+
+
+def split_message(text, limit=MESSAGE_CHUNK):
+    """Split a long text on line breaks, so each part fits in one Telegram message."""
+    if len(text) <= limit:
+        return [text]
+    parts, current = [], ""
+    for line in text.split("\n"):
+        candidate = line if not current else current + "\n" + line
+        if current and len(candidate) > limit:
+            parts.append(current)
+            current = line
+        else:
+            current = candidate
+    parts.append(current)
+    return parts
+
+
+def send_reply(token, chat_id, reply):
+    parts = split_message(reply.text)
+    for i, part in enumerate(parts):
+        markup = reply.markup if i == len(parts) - 1 else None
+        try:
+            send_text(token, chat_id, part, html_mode=reply.html, reply_markup=markup)
+        except TelegramError as exc:
+            log.error("Could not send a reply: %s", exc)
+            return
+        time.sleep(SEND_PAUSE)
+
+
+def show(token, chat_id, message_id, reply):
+    """Replace the menu the owner tapped with the new screen; send a new message if that is not possible."""
+    if message_id and len(reply.text) <= MESSAGE_CHUNK:
+        payload = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": reply.text,
+            "link_preview_options": {"is_disabled": True},
+        }
+        if reply.html:
+            payload["parse_mode"] = "HTML"
+        if reply.markup:
+            payload["reply_markup"] = reply.markup
+        try:
+            telegram_call(token, "editMessageText", payload)
+            return
+        except TelegramError as exc:
+            if "not modified" in str(exc):
+                return
+            log.info("Could not edit the menu message (%s); sending a new one.", exc)
+    send_reply(token, chat_id, reply)
+
+
+def handle_message(conn, token, owner_id, message):
+    chat_id = str((message.get("chat") or {}).get("id", ""))
+    if chat_id != str(owner_id):
+        return
+    text = (message.get("text") or "").strip()
+    if not text:
+        return
+    try:
+        if text.startswith("/"):
+            clear_flow(conn, chat_id)  # any command ends the step that was open
+            reply = command_reply(conn, chat_id, text)
+        else:
+            flow, expired = load_flow(conn, chat_id)
+            if expired:
+                reply = plain(EXPIRED_TEXT, BACK_MARKUP)
+            elif flow is None:
+                return  # plain text outside a step is ignored
+            else:
+                reply = flow_reply(conn, chat_id, flow, text)
+    except Exception:
+        log.exception("A message could not be handled.")
+        reply = plain("Something went wrong with that command. Please try again later.", MENU_MARKUP)
+    send_reply(token, owner_id, reply)
+
+
+def handle_callback(conn, token, owner_id, query):
+    message = query.get("message") or {}
+    chat_id = str((message.get("chat") or {}).get("id", ""))
+    from_id = str((query.get("from") or {}).get("id", ""))
+    if chat_id != str(owner_id) or from_id != str(owner_id):
+        return  # other people get no answer at all
+    callback_id = query.get("id")
+    if callback_id:
+        try:
+            answer_callback(token, callback_id)
+        except TelegramError as exc:
+            log.info("Could not answer a button tap: %s", exc)
+    try:
+        reply = callback_reply(conn, chat_id, query.get("data") or "")
+    except Exception:
+        log.exception("A button action failed.")
+        reply = screen(GENERIC_ERROR, MENU_MARKUP)
+    show(token, owner_id, message.get("message_id"), reply)
+
+
+def process_updates(conn, token, owner_id):
     offset = int(get_state(conn, "update_offset", "0"))
     updates = telegram_call(
-        token, "getUpdates", {"offset": offset, "timeout": 0, "allowed_updates": ["message"]}
+        token, "getUpdates",
+        {"offset": offset, "timeout": 0, "allowed_updates": ["message", "callback_query"]},
     )
     for update in updates:
+        # The offset is stored before the update is handled, so an update is never handled twice.
         set_state(conn, "update_offset", str(update["update_id"] + 1))
-        message = update.get("message") or {}
-        if str((message.get("chat") or {}).get("id")) != str(owner_id):
-            continue
-        text = (message.get("text") or "").strip()
-        if not text.startswith("/"):
-            continue
         try:
-            reply = handle_command(conn, text)
+            if update.get("callback_query"):
+                handle_callback(conn, token, owner_id, update["callback_query"])
+            elif update.get("message"):
+                handle_message(conn, token, owner_id, update["message"])
         except Exception:
-            log.exception("A command failed.")
-            reply = "Something went wrong with that command. Please try again later."
-        try:
-            send_text(token, owner_id, reply)
-        except TelegramError as exc:
-            log.error("Could not reply to a command: %s", exc)
+            log.exception("An update could not be handled.")
 
 
 # ---------- entry point ----------
@@ -460,7 +896,7 @@ def main(argv=None):
     conn = open_db(DB_PATH)
 
     if args.dry_run:
-        for url in list_feeds(conn):
+        for url in list_feeds(conn, active_only=True):
             check_feed(conn, url, send=None, dry_run=True)
         return 0
 
@@ -469,11 +905,16 @@ def main(argv=None):
         return 2
 
     try:
-        process_commands(conn, token, owner)
+        sync_bot_commands(conn, token)
+    except TelegramError as exc:
+        log.error("Could not update the / command list: %s", exc)
+
+    try:
+        process_updates(conn, token, owner)
     except TelegramError as exc:
         log.error("Could not read commands: %s", exc)
 
-    for url in list_feeds(conn):
+    for url in list_feeds(conn, active_only=True):
         check_feed(conn, url, send=lambda text: send_text(token, owner, text, html_mode=True))
     return 0
 

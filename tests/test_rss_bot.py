@@ -5,6 +5,7 @@ import io
 import os
 import sqlite3
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -19,6 +20,10 @@ import rss_bot  # noqa: E402
 
 FIXTURE = os.path.join(HERE, "fixtures", "comss_club_sample.xml")
 FEED_URL = "https://www.comss.ru/club.php"
+OTHER_URL = "https://example.org/other.xml"
+TOKEN = "123456:TEST-VALUE"
+OWNER = "424242"
+STRANGER = "777"
 
 
 def fixture_entries():
@@ -31,13 +36,53 @@ def fake_feed(entries):
 
 
 def new_db():
-    conn = sqlite3.connect(":memory:")
-    conn.executescript(rss_bot.SCHEMA)
-    return conn
+    return rss_bot.open_db(":memory:")
 
 
 def identity_translate(text):
     return text, True
+
+
+class FakeTelegram:
+    """Stands in for the Telegram web API. Records every call and answers getUpdates from a list."""
+
+    def __init__(self):
+        self.updates = []
+        self.calls = []
+        self.failing = set()
+
+    def __call__(self, url, json=None, timeout=None):
+        method = url.rsplit("/", 1)[-1]
+        payload = json or {}
+        self.calls.append((method, payload))
+        resp = mock.Mock()
+        if method in self.failing:
+            resp.status_code = 400
+            resp.json.return_value = {"ok": False, "description": "test failure"}
+        elif method == "getUpdates":
+            resp.status_code = 200
+            pending = [u for u in self.updates if u["update_id"] >= payload["offset"]]
+            resp.json.return_value = {"ok": True, "result": pending}
+        else:
+            resp.status_code = 200
+            resp.json.return_value = {"ok": True, "result": {}}
+        return resp
+
+    def methods(self, name):
+        return [payload for method, payload in self.calls if method == name]
+
+
+def msg_update(update_id, text, chat=OWNER):
+    return {"update_id": update_id,
+            "message": {"message_id": update_id, "chat": {"id": int(chat)},
+                        "from": {"id": int(chat)}, "text": text}}
+
+
+def tap_update(update_id, data, chat=OWNER, message_id=50):
+    return {"update_id": update_id,
+            "callback_query": {"id": f"cb{update_id}", "from": {"id": int(chat)}, "data": data,
+                               "message": {"message_id": message_id, "chat": {"id": int(chat)},
+                                           "text": "menu"}}}
 
 
 class CheckFeedTests(unittest.TestCase):
@@ -227,6 +272,271 @@ class TelegramTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(rss_bot.main([]), 2)
         self.assertIn("TELEGRAM_BOT_TOKEN", err.getvalue())
+
+
+class BotTestCase(unittest.TestCase):
+    """Base for the menu tests: a fake Telegram, a fake clock and a fake feed reader."""
+
+    def setUp(self):
+        self.conn = new_db()
+        self.tg = FakeTelegram()
+        self.now = 1000.0
+        self.fetched = []
+        self.good_entries = fixture_entries()
+        self.patches = [
+            mock.patch.object(rss_bot.requests, "post", side_effect=self.tg),
+            mock.patch.object(rss_bot, "SEND_PAUSE", 0),
+            mock.patch.object(rss_bot, "translate_to_english", identity_translate),
+            mock.patch.object(rss_bot, "clock", side_effect=lambda: self.now),
+            mock.patch.object(rss_bot, "fetch_feed", side_effect=self.fake_fetch),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.conn.close)
+
+    def fake_fetch(self, url):
+        self.fetched.append(url)
+        return fake_feed(self.good_entries) if url == FEED_URL else None
+
+    def run_updates(self, *updates):
+        self.tg.updates.extend(updates)
+        rss_bot.process_updates(self.conn, TOKEN, OWNER)
+
+    def shown(self):
+        return [p.get("text", "") for m, p in self.tg.calls if m in ("sendMessage", "editMessageText")]
+
+    def buttons(self, reply_markup):
+        return [b for row in (reply_markup or {}).get("inline_keyboard", []) for b in row]
+
+
+class MenuFlowTests(BotTestCase):
+    def test_menu_command_shows_buttons(self):
+        self.run_updates(msg_update(1, "/menu"))
+        markup = self.tg.methods("sendMessage")[-1]["reply_markup"]
+        data = sorted(b["callback_data"] for b in self.buttons(markup))
+        self.assertEqual(data, sorted(["add", "edit", "del", "subs", "help"]))
+
+    def test_add_button_saves_after_a_good_link(self):
+        self.run_updates(tap_update(1, "add"), msg_update(2, FEED_URL))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [FEED_URL])
+        self.assertIn("Send me the RSS", self.tg.methods("editMessageText")[0]["text"])
+        self.assertIn("Saved", self.shown()[-1])
+        self.assertEqual(self.tg.methods("answerCallbackQuery")[0]["callback_query_id"], "cb1")
+
+    def test_invalid_link_keeps_the_step_open(self):
+        self.run_updates(tap_update(1, "add"), msg_update(2, "not a link"))
+        flow, expired = rss_bot.load_flow(self.conn, OWNER)
+        self.assertEqual(flow["step"], "await_link")
+        self.assertFalse(expired)
+        self.assertIn("does not look like a web link", self.shown()[-1])
+        self.run_updates(msg_update(3, FEED_URL))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [FEED_URL])
+
+    def test_unreadable_feed_is_not_saved(self):
+        self.run_updates(tap_update(1, "add"), msg_update(2, OTHER_URL))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [])
+        self.assertEqual(self.fetched, [OTHER_URL])
+        self.assertIn("did not save it", self.shown()[-1])
+
+    def test_add_command_with_link_saves_directly(self):
+        self.run_updates(msg_update(1, f"/add {FEED_URL}"))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [FEED_URL])
+
+    def test_edit_rename(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        token = rss_bot.feed_token(FEED_URL)
+        self.run_updates(tap_update(1, "edit"), tap_update(2, f"e:{token}"),
+                         tap_update(3, f"en:{token}"), msg_update(4, "  My   Club  "))
+        self.assertEqual(rss_bot.feed_details(self.conn), [(FEED_URL, "My Club", False)])
+        self.assertIn("Name saved", self.shown()[-1])
+
+    def test_rename_rejects_a_name_that_is_too_long(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        token = rss_bot.feed_token(FEED_URL)
+        self.run_updates(tap_update(1, f"en:{token}"), msg_update(2, "x" * (rss_bot.NAME_LIMIT + 1)))
+        self.assertEqual(rss_bot.feed_details(self.conn), [(FEED_URL, None, False)])
+        self.assertIn(str(rss_bot.NAME_LIMIT), self.shown()[-1])
+        self.assertIsNotNone(rss_bot.load_flow(self.conn, OWNER)[0])
+
+    def test_pause_and_resume(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        rss_bot.mark_checked(self.conn, FEED_URL)
+        token = rss_bot.feed_token(FEED_URL)
+        self.run_updates(tap_update(1, f"ep:{token}"))
+        self.assertEqual(rss_bot.feed_details(self.conn), [(FEED_URL, None, True)])
+        self.assertEqual(rss_bot.list_feeds(self.conn, active_only=True), [])
+        self.assertIn("Paused.", self.shown()[-1])
+        self.run_updates(tap_update(2, f"ep:{token}"))
+        self.assertEqual(rss_bot.feed_details(self.conn), [(FEED_URL, None, False)])
+        self.assertEqual(rss_bot.list_feeds(self.conn, active_only=True), [FEED_URL])
+        # Resuming starts the gentle first check again.
+        self.assertIsNone(rss_bot.feed_last_checked(self.conn, FEED_URL))
+
+    def test_delete_asks_first_and_deletes_on_yes(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        rss_bot.mark_sent(self.conn, FEED_URL, "k1")
+        token = rss_bot.feed_token(FEED_URL)
+        self.run_updates(tap_update(1, f"d:{token}"))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [FEED_URL])
+        confirm = [b["callback_data"] for b in self.buttons(self.tg.methods("editMessageText")[-1]["reply_markup"])]
+        self.assertIn(f"dy:{token}", confirm)
+        self.run_updates(tap_update(2, f"dy:{token}"))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [])
+        self.assertEqual(rss_bot.sent_keys(self.conn, FEED_URL), set())
+
+    def test_delete_cancel_keeps_the_feed(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        token = rss_bot.feed_token(FEED_URL)
+        self.run_updates(tap_update(1, f"d:{token}"), tap_update(2, "cancel"))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [FEED_URL])
+        self.assertIsNone(rss_bot.load_flow(self.conn, OWNER)[0])
+
+    def test_cancel_command_ends_the_step(self):
+        self.run_updates(tap_update(1, "add"), msg_update(2, "/cancel"))
+        self.assertIsNone(rss_bot.load_flow(self.conn, OWNER)[0])
+        before = len(self.shown())
+        self.run_updates(msg_update(3, "hello"))
+        self.assertEqual(len(self.shown()), before)
+        self.assertEqual(rss_bot.list_feeds(self.conn), [])
+
+    def test_expired_step_is_dropped(self):
+        self.run_updates(tap_update(1, "add"))
+        self.now = 1000.0 + rss_bot.FLOW_TTL + 1
+        self.run_updates(msg_update(2, FEED_URL))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [])
+        self.assertIn("expired", self.shown()[-1])
+        self.assertIsNone(rss_bot.get_state(self.conn, rss_bot.flow_key(OWNER)))
+
+    def test_step_still_open_inside_the_time_limit(self):
+        self.run_updates(tap_update(1, "add"))
+        self.now = 1000.0 + rss_bot.FLOW_TTL - 1
+        self.run_updates(msg_update(2, FEED_URL))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [FEED_URL])
+
+    def test_owner_only_for_messages_and_taps(self):
+        self.run_updates(msg_update(1, "/menu", chat=STRANGER), tap_update(2, "add", chat=STRANGER),
+                         msg_update(3, "/list", chat=STRANGER))
+        self.assertEqual([m for m, _ in self.tg.calls if m != "getUpdates"], [])
+        self.assertIsNone(rss_bot.load_flow(self.conn, STRANGER)[0])
+
+    def test_a_stranger_cannot_answer_the_owners_step(self):
+        self.run_updates(tap_update(1, "add"), msg_update(2, FEED_URL, chat=STRANGER))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [])
+        self.assertIsNotNone(rss_bot.load_flow(self.conn, OWNER)[0])
+
+    def test_every_owner_tap_is_answered(self):
+        self.run_updates(tap_update(1, "menu"), tap_update(2, "help"), tap_update(3, "subs"))
+        answered = [p["callback_query_id"] for p in self.tg.methods("answerCallbackQuery")]
+        self.assertEqual(answered, ["cb1", "cb2", "cb3"])
+
+    def test_failed_answer_does_not_block_the_action(self):
+        self.tg.failing.add("answerCallbackQuery")
+        self.run_updates(tap_update(1, "add"), msg_update(2, FEED_URL))
+        self.assertEqual(rss_bot.list_feeds(self.conn), [FEED_URL])
+
+    def test_offset_is_stored_and_nothing_is_handled_twice(self):
+        self.tg.updates = [msg_update(1, "/menu"), msg_update(2, "/help")]
+        rss_bot.process_updates(self.conn, TOKEN, OWNER)
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "3")
+        self.assertEqual(len(self.tg.methods("sendMessage")), 2)
+        # The fake Telegram honours the offset, so the same two updates are not returned again.
+        rss_bot.process_updates(self.conn, TOKEN, OWNER)
+        self.assertEqual(len(self.tg.methods("sendMessage")), 2)
+        self.tg.updates.append(msg_update(3, "/help"))
+        rss_bot.process_updates(self.conn, TOKEN, OWNER)
+        self.assertEqual(len(self.tg.methods("sendMessage")), 3)
+        self.assertEqual([p["offset"] for p in self.tg.methods("getUpdates")], [0, 3, 3])
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "4")
+
+    def test_command_list_is_sent_once(self):
+        rss_bot.sync_bot_commands(self.conn, TOKEN)
+        rss_bot.sync_bot_commands(self.conn, TOKEN)
+        calls = self.tg.methods("setMyCommands")
+        self.assertEqual(len(calls), 1)
+        names = [c["command"] for c in calls[0]["commands"]]
+        for name in ("menu", "add", "edit", "delete", "list", "remove", "cancel", "help"):
+            self.assertIn(name, names)
+
+    def test_button_data_fits_telegram_limit(self):
+        long_url = "https://example.com/" + "a" * 400 + ".xml"
+        rss_bot.add_feed(self.conn, long_url)
+        token = rss_bot.feed_token(long_url)
+        replies = [rss_bot.callback_reply(self.conn, OWNER, data)
+                   for data in ("e", "d", "subs", f"e:{token}", f"d:{token}")]
+        counted = 0
+        for reply in replies:
+            for b in self.buttons(reply.markup):
+                counted += 1
+                self.assertLessEqual(len(b["callback_data"].encode("utf-8")), 64)
+        self.assertGreater(counted, 0)
+
+    def test_failed_edit_falls_back_to_a_new_message(self):
+        self.tg.failing.add("editMessageText")
+        self.run_updates(tap_update(1, "menu"))
+        self.assertIn("DealPulse Feed menu", self.tg.methods("sendMessage")[-1]["text"])
+
+    def test_subscriptions_escape_names(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        rss_bot.set_feed_name(self.conn, FEED_URL, "<i>Club</i> & more")
+        reply = rss_bot.callback_reply(self.conn, OWNER, "subs")
+        self.assertTrue(reply.html)
+        self.assertIn("&lt;i&gt;Club&lt;/i&gt; &amp; more", reply.text)
+        self.assertNotIn("<i>Club</i>", reply.text)
+
+    def test_help_button_is_escaped_and_mentions_the_schedule(self):
+        self.run_updates(tap_update(1, "help"))
+        sent = self.tg.methods("editMessageText")[-1]
+        self.assertEqual(sent["parse_mode"], "HTML")
+        self.assertIn("every 10 minutes", sent["text"])
+        self.assertIn("up to about 10 minutes", sent["text"])
+        self.assertNotIn("<link>", sent["text"])
+
+    def test_plain_text_outside_a_step_is_ignored(self):
+        self.run_updates(msg_update(1, "hello there"))
+        self.assertEqual(self.shown(), [])
+
+
+class MigrationAndRunTests(BotTestCase):
+    def test_old_database_is_migrated_and_keeps_its_feeds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "old.db")
+            old = sqlite3.connect(path)
+            old.executescript(
+                """
+                CREATE TABLE feeds (url TEXT PRIMARY KEY, added_at TEXT NOT NULL, last_checked TEXT);
+                CREATE TABLE sent_items (feed_url TEXT NOT NULL, item_key TEXT NOT NULL,
+                    sent_at TEXT NOT NULL, PRIMARY KEY (feed_url, item_key));
+                CREATE TABLE state (name TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO feeds VALUES ('https://example.com/a.xml', '2026-01-01 00:00:00', '2026-01-02 00:00:00');
+                """
+            )
+            old.commit()
+            old.close()
+            conn = rss_bot.open_db(path)
+            self.assertEqual(rss_bot.feed_details(conn), [("https://example.com/a.xml", None, False)])
+            self.assertEqual(rss_bot.feed_last_checked(conn, "https://example.com/a.xml"), "2026-01-02 00:00:00")
+            conn.close()
+            conn = rss_bot.open_db(path)  # a second open changes nothing
+            self.assertEqual(rss_bot.feed_details(conn), [("https://example.com/a.xml", None, False)])
+            conn.close()
+
+    def test_main_syncs_commands_and_checks_only_active_feeds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "bot.db")
+            setup = rss_bot.open_db(path)
+            rss_bot.add_feed(setup, FEED_URL)
+            rss_bot.add_feed(setup, OTHER_URL)
+            rss_bot.set_feed_paused(setup, OTHER_URL, True)
+            setup.close()
+            env = {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(rss_bot, "DB_PATH", path), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(rss_bot.main([]), 0)
+        self.assertEqual(self.fetched, [FEED_URL])
+        self.assertEqual(len(self.tg.methods("setMyCommands")), 1)
+        self.assertEqual(len(self.tg.methods("sendMessage")), 5)
 
 
 if __name__ == "__main__":
