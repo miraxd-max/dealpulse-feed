@@ -51,6 +51,7 @@ class FakeTelegram:
         self.updates = []
         self.calls = []
         self.failing = set()
+        self.webhook_url = ""  # empty means no web address is set (getUpdates works)
 
     def __call__(self, url, json=None, timeout=None):
         method = url.rsplit("/", 1)[-1]
@@ -64,6 +65,9 @@ class FakeTelegram:
             resp.status_code = 200
             pending = [u for u in self.updates if u["update_id"] >= payload["offset"]]
             resp.json.return_value = {"ok": True, "result": pending}
+        elif method == "getWebhookInfo":
+            resp.status_code = 200
+            resp.json.return_value = {"ok": True, "result": {"url": self.webhook_url}}
         else:
             resp.status_code = 200
             resp.json.return_value = {"ok": True, "result": {}}
@@ -638,6 +642,126 @@ class ReliabilityTests(BotTestCase):
                 report = json.load(f)
             self.assertIn("ValueError", report["errors"])
             self.assertNotIn("secret-detail", json.dumps(report))
+
+
+class DispatchTests(BotTestCase):
+    """Instant runs: the Worker passes one update in RSS_BOT_UPDATE. Also the webhook skip and the owner check."""
+
+    def run_check_with(self, raw):
+        """Run the normal check with the given RSS_BOT_UPDATE text (None means the variable is not set)."""
+        report = rss_bot.new_report()
+        env = {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}
+        if raw is not None:
+            env[rss_bot.UPDATE_ENV] = raw
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()):
+            code = rss_bot.run_check(self.conn, report)
+        return code, report
+
+    # dispatch input parsing
+
+    def test_empty_input_means_a_normal_run(self):
+        self.assertIsNone(rss_bot.parse_update_input(""))
+        self.assertIsNone(rss_bot.parse_update_input("   \n"))
+        self.assertIsNone(rss_bot.parse_update_input(None))
+
+    def test_message_and_button_tap_are_accepted(self):
+        self.assertEqual(rss_bot.parse_update_input(json.dumps(msg_update(9, "/help"))), msg_update(9, "/help"))
+        tap = tap_update(10, "menu")
+        self.assertEqual(rss_bot.parse_update_input(json.dumps(tap)), tap)
+
+    def test_unusable_input_is_rejected(self):
+        bad = [
+            "not json",
+            "[]",
+            json.dumps({"message": {"text": "/help"}}),                        # no update id
+            json.dumps({"update_id": "9", "message": {}}),                     # id is not a number
+            json.dumps({"update_id": 9, "edited_message": {"text": "x"}}),     # not a message or a button tap
+        ]
+        for raw in bad:
+            with self.subTest(raw=raw), self.assertRaises(rss_bot.BadUpdateInput):
+                rss_bot.parse_update_input(raw)
+
+    def test_bad_input_is_reported_and_nothing_is_read_or_sent(self):
+        code, report = self.run_check_with("not json")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"], ["BadUpdateInput"])
+        self.assertEqual(self.tg.methods("getUpdates"), [])
+        self.assertEqual(self.tg.methods("sendMessage"), [])
+
+    # instant run
+
+    def test_instant_run_handles_one_update_and_keeps_the_offset(self):
+        add = rss_bot.add_feed(self.conn, FEED_URL)
+        self.assertTrue(add)
+        code, report = self.run_check_with(json.dumps(msg_update(9, "/help")))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["commands_handled"], 1)
+        self.assertEqual(report["errors"], [])
+        help_texts = [p["text"] for p in self.tg.methods("sendMessage") if "DealPulse Feed help" in p["text"]]
+        self.assertEqual(len(help_texts), 1)
+        self.assertEqual(self.tg.methods("getUpdates"), [])          # no getUpdates in an instant run
+        self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))  # the stored offset is not moved
+        self.assertEqual(self.fetched, [FEED_URL])                   # the feed check still runs
+
+    def test_instant_button_tap_is_answered_and_the_menu_is_shown(self):
+        code, report = self.run_check_with(json.dumps(tap_update(12, "menu")))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.tg.methods("answerCallbackQuery")), 1)
+        self.assertEqual(len(self.tg.methods("editMessageText")), 1)
+        self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))
+
+    def test_failed_instant_reply_is_reported_and_offset_is_kept(self):
+        self.tg.failing.add("sendMessage")
+        code, report = self.run_check_with(json.dumps(msg_update(9, "/help")))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"], ["TelegramError"])
+        self.assertEqual(report["commands_handled"], 0)
+        self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))
+
+    # webhook skip
+
+    def test_active_webhook_skips_getupdates_but_still_checks_feeds(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        self.tg.webhook_url = "https://dealpulse-bot.example.workers.dev/"
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with(None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.tg.methods("getWebhookInfo")), 1)
+        self.assertEqual(self.tg.methods("getUpdates"), [])
+        self.assertIsNone(rss_bot.get_state(self.conn, "update_offset"))
+        self.assertEqual(self.fetched, [FEED_URL])
+
+    def test_no_webhook_reads_updates_with_getupdates(self):
+        self.tg.webhook_url = ""
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with(None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.tg.methods("getUpdates")), 1)
+        self.assertEqual(rss_bot.get_state(self.conn, "update_offset"), "2")
+
+    def test_failed_webhook_check_skips_getupdates_and_is_reported(self):
+        self.tg.failing.add("getWebhookInfo")
+        self.tg.updates = [msg_update(1, "/help")]
+        code, report = self.run_check_with(None)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"], ["TelegramError"])
+        self.assertEqual(self.tg.methods("getUpdates"), [])
+
+    # owner check
+
+    def test_instant_run_ignores_other_people(self):
+        code, report = self.run_check_with(json.dumps(msg_update(3, "/help", chat=STRANGER)))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.tg.methods("sendMessage"), [])
+
+    def test_instant_run_ignores_a_button_tap_from_someone_else(self):
+        code, report = self.run_check_with(json.dumps(tap_update(4, "menu", chat=STRANGER)))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.tg.methods("answerCallbackQuery"), [])
+        self.assertEqual(self.tg.methods("editMessageText"), [])
+        self.assertEqual(self.tg.methods("sendMessage"), [])
 
 
 if __name__ == "__main__":

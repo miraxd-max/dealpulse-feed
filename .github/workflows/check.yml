@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      update:
+        description: "One Telegram update as JSON, sent by the bot's Worker when the owner taps a button or sends a message. Leave empty for a normal check."
+        required: false
+        default: ""
+        type: string
 
 # Write access is only used to commit the run log (status/) back to main.
 permissions:
@@ -71,6 +77,9 @@ jobs:
         env:
           # The bot writes a short summary of this run here; the run log step reads it.
           RSS_BOT_REPORT: ${{ runner.temp }}/run-report.json
+          # Empty for a normal run. For an instant run the Worker passes one Telegram update here.
+          # It goes through the environment, never into the script text.
+          RSS_BOT_UPDATE: ${{ inputs.update }}
         run: python rss_bot.py
 
       - name: Save state for the next run

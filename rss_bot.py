@@ -55,6 +55,7 @@ NAME_LIMIT = 60            # characters allowed in a feed's display name
 MESSAGE_CHUNK = 3500       # longer menu texts are split, Telegram allows 4096 characters
 FEED_MIN_INTERVAL = 8 * 60  # seconds: runs come every 5 minutes, but each feed is fetched about every 10 minutes
 MAX_UPDATE_ATTEMPTS = 3    # an update that keeps failing is dropped after this many runs, so it cannot block the rest
+UPDATE_ENV = "RSS_BOT_UPDATE"  # one Telegram update (JSON) passed in by the Worker for an instant run
 
 log = logging.getLogger("rss_bot")
 
@@ -872,6 +873,55 @@ def failure_key(update_id):
     return f"update_failures:{update_id}"
 
 
+def handle_update(conn, token, owner_id, update):
+    """Handle one update: a button tap or a message. Raises when it could not be handled."""
+    if update.get("callback_query"):
+        handle_callback(conn, token, owner_id, update["callback_query"])
+    elif update.get("message"):
+        handle_message(conn, token, owner_id, update["message"])
+
+
+class BadUpdateInput(ValueError):
+    """The update text given to this run is not a usable Telegram update."""
+
+
+def parse_update_input(raw):
+    """Return the one Telegram update passed to this run, or None when the text is empty (a normal run).
+
+    The text is the update as JSON. Raises BadUpdateInput when text was given but it is not a message or a button tap.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        update = json.loads(text)
+    except (ValueError, RecursionError):
+        raise BadUpdateInput("not JSON")
+    if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
+        raise BadUpdateInput("no update id")
+    if not (isinstance(update.get("message"), dict) or isinstance(update.get("callback_query"), dict)):
+        raise BadUpdateInput("neither a message nor a button tap")
+    return update
+
+
+def webhook_is_set(token):
+    """True when Telegram sends this bot's updates to a web address. Then getUpdates is refused, so it is skipped."""
+    info = telegram_call(token, "getWebhookInfo", {})
+    return isinstance(info, dict) and bool(info.get("url"))
+
+
+def handle_dispatched_update(conn, token, owner_id, update, report):
+    """Handle the one update the Worker passed on. It did not come from getUpdates, so the stored offset is left alone."""
+    try:
+        handle_update(conn, token, owner_id, update)
+    except Exception as exc:
+        # Only the type of the error is kept: its message can contain addresses.
+        report["errors"].append(type(exc).__name__)
+        log.error("The button tap or message could not be handled (%s).", type(exc).__name__)
+        return
+    report["commands_handled"] += 1
+
+
 def process_updates(conn, token, owner_id, report=None):
     """Handle the owner's new updates, in order.
 
@@ -889,10 +939,7 @@ def process_updates(conn, token, owner_id, report=None):
         update_id = update["update_id"]
         handled = True
         try:
-            if update.get("callback_query"):
-                handle_callback(conn, token, owner_id, update["callback_query"])
-            elif update.get("message"):
-                handle_message(conn, token, owner_id, update["message"])
+            handle_update(conn, token, owner_id, update)
         except Exception as exc:
             handled = False
             report["errors"].append(type(exc).__name__)
@@ -936,7 +983,11 @@ def read_settings():
 
 
 def run_check(conn, report):
-    """The normal run: read the owner's updates, then send the new items of each due feed.
+    """The normal run: handle the owner's updates, then send the new items of each due feed.
+
+    The updates come from one of two places:
+    - an update passed in RSS_BOT_UPDATE (an instant run started by the Worker): only that one is handled;
+    - otherwise getUpdates, unless Telegram already delivers updates to a web address (then it is skipped).
 
     Returns 0 when nothing went wrong, 1 when something did (recorded in report["errors"]), 2 without settings.
     """
@@ -951,11 +1002,23 @@ def run_check(conn, report):
         log.error("Could not update the / command list: %s", exc)
         report["errors"].append("TelegramError")
 
+    raw_update = os.environ.get(UPDATE_ENV, "").strip()
     try:
-        process_updates(conn, token, owner, report)
-    except TelegramError as exc:
-        log.error("Could not read commands: %s", exc)
-        report["errors"].append("TelegramError")
+        update = parse_update_input(raw_update)
+    except BadUpdateInput as exc:
+        log.error("The update given to this run cannot be used (%s).", exc)
+        report["errors"].append("BadUpdateInput")
+    else:
+        try:
+            if raw_update:
+                handle_dispatched_update(conn, token, owner, update, report)
+            elif webhook_is_set(token):
+                log.info("Telegram sends updates to a web address for this bot, so getUpdates is skipped.")
+            else:
+                process_updates(conn, token, owner, report)
+        except TelegramError as exc:
+            log.error("Could not read commands: %s", exc)
+            report["errors"].append("TelegramError")
 
     for url in list_feeds(conn, active_only=True):
         if not feed_is_due(conn, url):
