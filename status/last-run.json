@@ -1,0 +1,8 @@
+{
+  "result": "fail",
+  "items_sent": 1,
+  "commands_handled": 0,
+  "error": "TelegramError",
+  "utc": "2026-12-07T11:27:24Z",
+  "run_url": "https://github.com/miraxd-max/dealpulse-feed/actions/runs/47810191536"
+}
