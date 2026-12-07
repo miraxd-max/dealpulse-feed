@@ -1,0 +1,75 @@
+name: Hourly RSS check
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs never overlap. A run that starts while another is going waits its turn.
+concurrency:
+  group: rss-bot-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
+      # The saved feed list and "already sent" memory live here, outside the repository.
+      RSS_BOT_DB: ${{ github.workspace }}/state/bot_data.db
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the two secrets are set
+        id: secrets
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$OWNER_CHAT_ID" ]; then
+            echo "::warning::The secrets TELEGRAM_BOT_TOKEN and OWNER_CHAT_ID are not set yet. Add them under Settings, Secrets and variables, Actions. This run was skipped."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.secrets.outputs.ready == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install requirements
+        if: steps.secrets.outputs.ready == 'true'
+        run: python -m pip install -r requirements.txt
+
+      - name: Prepare the state folder
+        if: steps.secrets.outputs.ready == 'true'
+        run: mkdir -p state
+
+      - name: Restore saved state from the last run
+        if: steps.secrets.outputs.ready == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: state/bot_data.db
+          key: rss-bot-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            rss-bot-state-
+
+      - name: Run the check once
+        if: steps.secrets.outputs.ready == 'true'
+        run: python rss_bot.py
+
+      - name: Save state for the next run
+        if: always() && steps.secrets.outputs.ready == 'true' && hashFiles('state/bot_data.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state/bot_data.db
+          key: rss-bot-state-${{ github.run_id }}-${{ github.run_attempt }}
