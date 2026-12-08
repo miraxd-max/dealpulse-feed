@@ -299,6 +299,191 @@ class SentMemoryTests(unittest.TestCase):
         self.assertEqual(rss_bot.sent_keys(self.conn, FEED_URL), set())
 
 
+class TitleDuplicateTests(unittest.TestCase):
+    """The same news from two feeds, or twice in one run, is sent once. Titles are compared after normalizing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "bot_data.db")
+        self.conn = rss_bot.open_db(self.path)
+        self.addCleanup(lambda: self.conn.close())
+        self.feeds = {}
+        self.sent = []
+        self.patches = [
+            mock.patch.object(rss_bot, "SEND_PAUSE", 0),
+            mock.patch.object(rss_bot, "translate_to_english", identity_translate),
+            mock.patch.object(rss_bot, "fetch_feed", side_effect=lambda url: self.feeds.get(url)),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        rss_bot.add_feed(self.conn, FEED_URL)
+        rss_bot.add_feed(self.conn, OTHER_URL)
+
+    def reopen(self):
+        self.conn.close()
+        self.conn = rss_bot.open_db(self.path)
+
+    def put(self, url, entries):
+        self.feeds[url] = fake_feed(entries)
+
+    def check(self, url, run_titles=None, dry_run=False):
+        return rss_bot.check_feed(self.conn, url, self.sent.append, dry_run=dry_run, run_titles=run_titles)
+
+    @staticmethod
+    def story(guid, title):
+        return {"id": guid, "title": title, "link": guid, "summary": "Story text."}
+
+    def test_same_title_from_two_feeds_is_sent_once(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "Big News")])
+        self.assertEqual(self.check(FEED_URL), 1)
+        self.assertEqual(self.check(OTHER_URL), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Big News", self.sent[0])
+        # The copy from the second feed is marked as seen, so later runs do not look at it again.
+        self.assertIn(rss_bot.item_key(self.story("https://site-b.example/9", "Big News")),
+                      rss_bot.sent_keys(self.conn, OTHER_URL))
+        self.assertEqual(self.check(OTHER_URL), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_same_title_in_one_run_is_sent_once(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/2", "Big News!"),
+                            self.story("https://site-a.example/1", "big   news")])
+        self.assertEqual(self.check(FEED_URL), 1)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_same_title_in_one_run_is_sent_once_on_a_later_run(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Old News")])
+        self.check(FEED_URL)
+        self.sent.clear()
+        self.put(FEED_URL, [self.story("https://site-a.example/3", "Fresh News"),
+                            self.story("https://site-a.example/2", "Fresh News"),
+                            self.story("https://site-a.example/1", "Old News")])
+        self.assertEqual(self.check(FEED_URL), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Fresh News", self.sent[0])
+
+    def test_same_article_with_a_new_id_on_the_same_feed_is_not_sent_again(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])
+        self.check(FEED_URL)
+        self.sent.clear()
+        self.put(FEED_URL, [self.story("https://site-a.example/77", "Big News")])
+        self.assertEqual(self.check(FEED_URL), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_different_titles_are_both_sent(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "Big News Two")])
+        self.assertEqual(self.check(FEED_URL), 1)
+        self.assertEqual(self.check(OTHER_URL), 1)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_title_rule_survives_reopening_the_database(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])
+        self.check(FEED_URL)
+        self.reopen()
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "Big   news!")])
+        self.sent.clear()
+        self.assertEqual(self.check(OTHER_URL), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_title_rule_survives_a_cache_restore(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])
+        self.check(FEED_URL)
+        self.sent.clear()
+        self.conn.close()
+        restored_dir = os.path.join(self.tmp.name, "restored")
+        os.makedirs(restored_dir)
+        restored_path = os.path.join(restored_dir, "bot_data.db")
+        shutil.copy(self.path, restored_path)
+        self.conn = rss_bot.open_db(restored_path)
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "Big News")])
+        self.assertEqual(self.check(OTHER_URL), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_failed_send_does_not_record_the_title(self):
+        calls = []
+
+        def fails_once(text):
+            calls.append(text)
+            if len(calls) == 1:
+                raise rss_bot.TelegramError("test failure")
+
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])
+        self.assertEqual(rss_bot.check_feed(self.conn, FEED_URL, fails_once), 0)
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "Big News")])
+        self.assertEqual(self.check(OTHER_URL), 1)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_title_check_uses_the_english_title_that_is_sent(self):
+        translations = {"خبر مهم": "Big News"}
+
+        def translate(text):
+            return translations.get(text, text), True
+
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "خبر مهم")])
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "Big News")])
+        with mock.patch.object(rss_bot, "translate_to_english", translate):
+            self.assertEqual(self.check(FEED_URL), 1)
+            self.assertIn("Big News", self.sent[0])
+            self.assertEqual(self.check(OTHER_URL), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_arabic_titles_match_with_and_without_vowel_marks(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "خَبَر مهم؟")])
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "خبر مهم")])
+        self.assertEqual(self.check(FEED_URL), 1)
+        self.assertEqual(self.check(OTHER_URL), 0)
+
+    def test_normalize_title(self):
+        n = rss_bot.normalize_title
+        self.assertEqual(n("  Big   NEWS! "), "big news")
+        self.assertEqual(n("Trump's deal - Reuters"), "trump s deal reuters")
+        self.assertEqual(n("Café 2026"), "café 2026")
+        self.assertEqual(n("خبر مهم: الجمعة"), "خبر مهم الجمعة")
+        self.assertEqual(n("!!! ..."), "")
+        self.assertEqual(n(""), "")
+        self.assertEqual(n(None), "")
+
+    def test_dry_run_shows_a_duplicate_once_and_saves_nothing(self):
+        self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])
+        self.put(OTHER_URL, [self.story("https://site-b.example/9", "Big News")])
+        run_titles = set()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.check(FEED_URL, run_titles=run_titles, dry_run=True), 1)
+            self.assertEqual(self.check(OTHER_URL, run_titles=run_titles, dry_run=True), 0)
+        self.assertEqual(out.getvalue().count("Big News"), 1)
+        self.assertIn("Skipped", out.getvalue())
+        self.assertEqual(self.sent, [])
+        self.assertFalse(rss_bot.title_was_sent(self.conn, "big news"))
+        self.assertEqual(rss_bot.sent_keys(self.conn, FEED_URL), set())
+
+    def test_old_database_gets_the_title_table_and_keeps_its_items(self):
+        old_path = os.path.join(self.tmp.name, "old.db")
+        old = sqlite3.connect(old_path)
+        old.executescript(
+            """
+            CREATE TABLE feeds (url TEXT PRIMARY KEY, added_at TEXT NOT NULL, last_checked TEXT,
+                name TEXT, paused INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE sent_items (feed_url TEXT NOT NULL, item_key TEXT NOT NULL,
+                sent_at TEXT NOT NULL, PRIMARY KEY (feed_url, item_key));
+            CREATE TABLE state (name TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO sent_items VALUES ('https://example.com/a.xml', 'abc', '2026-01-01 00:00:00');
+            """
+        )
+        old.commit()
+        old.close()
+        conn = rss_bot.open_db(old_path)
+        self.assertFalse(rss_bot.title_was_sent(conn, "big news"))
+        rss_bot.mark_title_sent(conn, "big news")
+        self.assertTrue(rss_bot.title_was_sent(conn, "big news"))
+        self.assertEqual(rss_bot.sent_keys(conn, "https://example.com/a.xml"), {"abc"})
+        conn.close()
+
+
 class MessageTests(unittest.TestCase):
     def test_text_helpers(self):
         self.assertEqual(rss_bot.clean_text("<p>Fish &amp; chips</p>\n  more"), "Fish & chips more")

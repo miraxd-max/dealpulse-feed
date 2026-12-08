@@ -21,6 +21,7 @@
 - 🌍 **Automatic English translation** with free services, no account or key needed
 - 🔗 **Original link** under every item
 - 🧠 **No repeats**: a memory of sent items is kept between runs
+- 🔁 **Same news twice**: if two feeds carry an item with the same English title, it is sent once (the first one that goes out is kept; later copies are skipped). Items sent before this rule was added are not compared, and two different articles with exactly the same short title will also be treated as one
 - 🆕 **Only new items**: a newly added feed sends nothing from what it already shows; only items published after you add it are sent
 - 🚦 **Polite to websites**: checks robots.txt, and never bypasses logins, CAPTCHAs or bot blocks
 - 🔐 **Private**: only your chat gets replies, and the secrets stay in GitHub settings

@@ -25,6 +25,7 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.robotparser
 from collections import namedtuple
@@ -77,6 +78,10 @@ CREATE TABLE IF NOT EXISTS sent_items (
     item_key TEXT NOT NULL,
     sent_at TEXT NOT NULL,
     PRIMARY KEY (feed_url, item_key)
+);
+CREATE TABLE IF NOT EXISTS sent_titles (
+    title TEXT PRIMARY KEY,
+    sent_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS state (
     name TEXT PRIMARY KEY,
@@ -186,6 +191,16 @@ def mark_sent(conn, url, key):
     conn.commit()
 
 
+def title_was_sent(conn, title):
+    """True when an item with this normalized title was sent, from any feed and in any earlier run."""
+    return conn.execute("SELECT 1 FROM sent_titles WHERE title = ?", (title,)).fetchone() is not None
+
+
+def mark_title_sent(conn, title):
+    conn.execute("INSERT OR IGNORE INTO sent_titles (title, sent_at) VALUES (?, ?)", (title, now_iso()))
+    conn.commit()
+
+
 def get_state(conn, name, default=None):
     row = conn.execute("SELECT value FROM state WHERE name = ?", (name,)).fetchone()
     return row[0] if row else default
@@ -264,6 +279,22 @@ def item_key(entry):
     if not raw:
         return ""
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def normalize_title(text):
+    """The form used to compare titles: lowercase, no vowel marks, punctuation and extra spaces removed.
+
+    Letters and digits of every script are kept, so Arabic titles compare as Arabic.
+    Returns "" when nothing is left (such a title is never used for the duplicate check).
+    """
+    text = unicodedata.normalize("NFKC", text or "").lower()
+    kept = []
+    for ch in text:
+        category = unicodedata.category(ch)
+        if category[0] == "M":          # vowel marks and similar: dropped without a space
+            continue
+        kept.append(ch if category[0] in "LN" else " ")
+    return " ".join("".join(kept).split())
 
 
 def _allowed_by_robots_text(robots_text, url):
@@ -489,11 +520,18 @@ def sync_bot_commands(conn, token):
 
 # ---------- feed checks ----------
 
-def check_feed(conn, url, send, dry_run=False, problems=None):
+def check_feed(conn, url, send, dry_run=False, problems=None, run_titles=None):
     """Send the new items of one feed. Returns the number of items sent (or that would be sent).
+
+    An item whose English title matches an item already sent (from any feed, or earlier in this run)
+    is not sent again; it is marked as seen so it is not looked at again. run_titles is the set of
+    titles sent in the current run; pass the same set to every feed checked in one run (dry runs need it,
+    because they save nothing).
 
     When a send fails, the item is kept for the next run and "TelegramError" is added to problems (if given).
     """
+    if run_titles is None:
+        run_titles = set()
     parsed = fetch_feed(url)
     if parsed is None:
         return 0
@@ -521,10 +559,22 @@ def check_feed(conn, url, send, dry_run=False, problems=None):
     # Feeds list newest first; send the oldest of the batch first so the chat reads in order.
     for key, entry in reversed(to_send):
         title_en, desc_en, link, fully = make_item_text(entry)
+        # Compared on the English title, which is the title the owner actually receives.
+        title = normalize_title(title_en)
+        if title and (title in run_titles or title_was_sent(conn, title)):
+            log.info("%s: skipped an item whose title was already sent.", url)
+            if dry_run:
+                print("(Skipped: the same title was already sent from another feed or earlier.)")
+                print("-" * 40)
+            else:
+                mark_sent(conn, url, key)
+            continue
         message = format_message(title_en, desc_en, link, fully)
         if dry_run:
             print(plain_preview(message))
             print("-" * 40)
+            if title:
+                run_titles.add(title)
             sent += 1
             continue
         try:
@@ -535,6 +585,9 @@ def check_feed(conn, url, send, dry_run=False, problems=None):
                 problems.append("TelegramError")
             continue
         mark_sent(conn, url, key)
+        if title:
+            mark_title_sent(conn, title)
+            run_titles.add(title)
         sent += 1
         time.sleep(SEND_PAUSE)
 
@@ -1087,6 +1140,7 @@ def run_check(conn, report):
             log.error("Could not read commands: %s", exc)
             report["errors"].append("TelegramError")
 
+    run_titles = set()
     for url in list_feeds(conn, active_only=True):
         if not feed_is_due(conn, url):
             continue
@@ -1095,6 +1149,7 @@ def run_check(conn, report):
             conn, url,
             send=lambda text: send_text(token, owner, text, html_mode=True),
             problems=report["errors"],
+            run_titles=run_titles,
         )
     return 1 if report["errors"] else 0
 
@@ -1117,8 +1172,9 @@ def main(argv=None):
     conn = open_db(DB_PATH)
 
     if args.dry_run:
+        run_titles = set()
         for url in list_feeds(conn, active_only=True):
-            check_feed(conn, url, send=None, dry_run=True)
+            check_feed(conn, url, send=None, dry_run=True, run_titles=run_titles)
         return 0
 
     report = new_report()
