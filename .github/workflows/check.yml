@@ -121,9 +121,16 @@ jobs:
               echo "The run log was committed to main."
               exit 0
             fi
-            echo "The push was refused, probably because main moved on. Fetching and retrying ($attempt of 3)."
+            if [ "$attempt" -eq 3 ]; then
+              break
+            fi
+            echo "The push was refused (main may have moved on). Fetching and retrying ($attempt of 3)."
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" fetch origin main
-            git rebase origin/main || { git rebase --abort; break; }
+            if ! git rebase origin/main; then
+              git rebase --abort
+              echo "::error::The run log could not be merged with the newer main (a conflict). Nothing was pushed."
+              exit 1
+            fi
             sleep 5
           done
           echo "::error::The run log could not be pushed to main after 3 tries."

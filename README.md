@@ -21,7 +21,7 @@
 - 🌍 **Automatic English translation** with free services, no account or key needed
 - 🔗 **Original link** under every item
 - 🧠 **No repeats**: a memory of sent items is kept between runs
-- 🔁 **Same news twice**: if two feeds carry an item with the same English title, it is sent once (the first one that goes out is kept; later copies are skipped). Items sent before this rule was added are not compared, and two different articles with exactly the same short title will also be treated as one
+- 🔁 **Same news twice**: if two feeds carry an item with the same English title, it is sent once (the first one that goes out is kept; later copies are skipped). Items sent before this rule was added are not compared, and two different articles with exactly the same short title will also be treated as one. Titles are compared ignoring capitals, apostrophes, the Arabic stretching mark, emoji and decoration, but symbols that change meaning (such as + # % $ and the degree sign) are kept, so C++ and C, or 5% and 5, are different titles
 - 🆕 **Only new items**: a newly added feed sends nothing from what it already shows; only items published after you add it are sent
 - 🚦 **Polite to websites**: checks robots.txt, and never bypasses logins, CAPTCHAs or bot blocks
 - 🔐 **Private**: only your chat gets replies, and the secrets stay in GitHub settings
@@ -33,7 +33,7 @@
 3. **Add two secrets.** In this repository, go to **Settings → Secrets and variables → Actions → New repository secret**, and add:
    - `TELEGRAM_BOT_TOKEN`: the token from BotFather
    - `OWNER_CHAT_ID`: your chat ID from step 2
-4. **Run it once.** Open the **Actions** tab, choose **RSS check every 10 minutes**, then **Run workflow**. If the secrets are missing, the run is skipped and shows a warning.
+4. **Run it once.** Open the **Actions** tab, choose **RSS check every 5 minutes**, then **Run workflow**. If the secrets are missing, the run is skipped and shows a warning.
 5. **Open the menu.** Open your bot in Telegram and press `/start` or type `/menu`. Then use the buttons, or send `/add` with an RSS link, for example `/add https://example.com/feed.xml`. The bot saves the feed only if it can read it now, and sends only items published after you add it.
 
 ## 🤖 Menu and commands

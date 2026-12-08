@@ -440,12 +440,51 @@ class TitleDuplicateTests(unittest.TestCase):
     def test_normalize_title(self):
         n = rss_bot.normalize_title
         self.assertEqual(n("  Big   NEWS! "), "big news")
-        self.assertEqual(n("Trump's deal - Reuters"), "trump s deal reuters")
+        self.assertEqual(n("Trump's deal - Reuters"), "trumps deal reuters")
+        self.assertEqual(n("Trump’s deal"), n("Trumps deal"))
         self.assertEqual(n("Café 2026"), "café 2026")
         self.assertEqual(n("خبر مهم: الجمعة"), "خبر مهم الجمعة")
         self.assertEqual(n("!!! ..."), "")
         self.assertEqual(n(""), "")
         self.assertEqual(n(None), "")
+
+    def test_symbols_that_change_meaning_are_kept(self):
+        n = rss_bot.normalize_title
+        self.assertEqual(n("C++ 12 released"), "c++ 12 released")
+        self.assertEqual(n("C# 12 released"), "c# 12 released")
+        self.assertNotEqual(n("C# 12 released"), n("C 12 released"))
+        self.assertNotEqual(n("Stock up 5%"), n("Stock up 5"))
+        self.assertNotEqual(n("$50 bill"), n("50 bill"))
+        self.assertEqual(n("Covid-19 rises"), n("Covid 19 rises"))
+
+    def test_emoji_and_decoration_are_ignored(self):
+        n = rss_bot.normalize_title
+        self.assertEqual(n("\U0001F525 Sale today"), n("Sale today"))
+        self.assertEqual(n("\U0001F525"), "")
+        self.assertEqual(n("• ★ ▶"), "")
+
+    def test_arabic_tatweel_is_ignored(self):
+        n = rss_bot.normalize_title
+        self.assertEqual(n("مـرحبا بالعالم"), n("مرحبا بالعالم"))
+
+    def test_symbol_titles_from_two_feeds_are_both_sent(self):
+        feeds = {}
+        sent = []
+        conn = rss_bot.open_db(":memory:")
+        rss_bot.add_feed(conn, FEED_URL)
+        rss_bot.add_feed(conn, OTHER_URL)
+        with mock.patch.object(rss_bot, "SEND_PAUSE", 0), \
+                mock.patch.object(rss_bot, "translate_to_english", identity_translate), \
+                mock.patch.object(rss_bot, "fetch_feed", side_effect=lambda url: feeds.get(url)):
+            feeds[FEED_URL] = fake_feed([{"id": "https://a.example/1", "title": "C++ 12 released",
+                                          "link": "https://a.example/1", "summary": "x"}])
+            feeds[OTHER_URL] = fake_feed([{"id": "https://b.example/1", "title": "C 12 released",
+                                           "link": "https://b.example/1", "summary": "y"}])
+            run_titles = set()
+            self.assertEqual(rss_bot.check_feed(conn, FEED_URL, sent.append, run_titles=run_titles), 1)
+            self.assertEqual(rss_bot.check_feed(conn, OTHER_URL, sent.append, run_titles=run_titles), 1)
+        self.assertEqual(len(sent), 2)
+        conn.close()
 
     def test_dry_run_shows_a_duplicate_once_and_saves_nothing(self):
         self.put(FEED_URL, [self.story("https://site-a.example/1", "Big News")])

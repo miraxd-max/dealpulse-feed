@@ -281,19 +281,29 @@ def item_key(entry):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def normalize_title(text):
-    """The form used to compare titles: lowercase, no vowel marks, punctuation and extra spaces removed.
+APOSTROPHES = "'’‘`ʼ"   # "Trump's" and "Trumps" are the same word
+SYMBOLS_KEPT = set("#%&@°")      # symbols that change what a title means: C# is not C, 5% is not 5
+ARABIC_TATWEEL = "ـ"             # the stretching line in Arabic words: decoration only
 
-    Letters and digits of every script are kept, so Arabic titles compare as Arabic.
-    Returns "" when nothing is left (such a title is never used for the duplicate check).
+
+def normalize_title(text):
+    """The form used to compare titles: lowercase, no vowel marks, most punctuation and extra spaces removed.
+
+    Letters and digits of every script are kept, so Arabic titles compare as Arabic. Symbols that change
+    the meaning (+ # % & $ and similar) are kept, so "C++" and "C#" are not the same title as "C".
+    Emoji and decorative symbols are dropped. Returns "" when nothing is left (such a title is never
+    used for the duplicate check).
     """
     text = unicodedata.normalize("NFKC", text or "").lower()
     kept = []
     for ch in text:
         category = unicodedata.category(ch)
-        if category[0] == "M":          # vowel marks and similar: dropped without a space
-            continue
-        kept.append(ch if category[0] in "LN" else " ")
+        if category[0] == "M" or ch == ARABIC_TATWEEL or ch in APOSTROPHES:
+            continue                    # vowel marks, tatweel, apostrophes: dropped without a space
+        if category[0] in "LN" or category in ("Sm", "Sc") or ch in SYMBOLS_KEPT:
+            kept.append(ch)
+        else:
+            kept.append(" ")
     return " ".join("".join(kept).split())
 
 
