@@ -1,9 +1,9 @@
 {
-  "result": "fail",
+  "result": "ok",
   "items_sent": 0,
   "commands_handled": 0,
-  "error": "BadUpdateInput",
+  "error": "",
   "warning": "",
-  "utc": "2026-12-08T06:12:14Z",
-  "run_url": "https://github.com/miraxd-max/dealpulse-feed/actions/runs/48000250653"
+  "utc": "2026-12-08T06:12:50Z",
+  "run_url": "https://github.com/miraxd-max/dealpulse-feed/actions/runs/48000329945"
 }
