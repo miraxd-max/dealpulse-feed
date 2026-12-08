@@ -7,7 +7,8 @@ Each run does four things:
 2. Keeps the Telegram "/" command list up to date.
 3. Checks every active (not paused) saved feed and finds items that were not sent before.
 4. Translates the title and short description to English and sends them,
-   with the original link under them.
+   with the original link under them. For the picture feeds (PHOTO_FEEDS) the picture is sent
+   first, with that text as its caption; without a usable picture the text is sent alone.
 
 Usage:
   python rss_bot.py                          normal run (needs the two environment values)
@@ -59,6 +60,14 @@ MAX_UPDATE_ATTEMPTS = 3    # an update that keeps failing is dropped after this 
 UPDATE_ENV = "RSS_BOT_UPDATE"  # one Telegram update (JSON) passed in by the Worker for an instant run
 READ_ATTEMPTS = 3          # tries for one Telegram read (the web address check and getUpdates)
 READ_PAUSE = 3             # seconds between two tries of the same read
+# Feeds whose items come with a picture: the picture is sent as a Telegram photo, with the text as its caption.
+PHOTO_FEEDS = frozenset({
+    "https://miraxd-max.github.io/comss-free-feed/comss-club.xml",
+    "http://feeds.feedburner.com/giveawayoftheday/feed",
+})
+CAPTION_LIMIT = 1024       # Telegram allows 1024 characters in a photo caption
+PHOTO_MAX_BYTES = 10 * 1024 * 1024  # larger pictures are not sent; the item goes as text
+PHOTO_FILE_NAMES = {"image/jpeg": "photo.jpg", "image/png": "photo.png"}  # the picture types Telegram takes here
 
 log = logging.getLogger("rss_bot")
 
@@ -281,6 +290,32 @@ def item_key(entry):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+IMG_SRC = re.compile(r"""<img\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def item_image_url(entry):
+    """Return the picture link of a feed item, or "" when it has none.
+
+    Looks at the enclosure, then the media content and thumbnail tags, then the first image in the description.
+    """
+    candidates = []
+    for enc in entry.get("enclosures") or []:
+        if str(enc.get("type", "")).startswith("image/"):
+            candidates.append(enc.get("href"))
+    for media in entry.get("media_content") or []:
+        if media.get("medium") == "image" or str(media.get("type", "")).startswith("image/"):
+            candidates.append(media.get("url"))
+    for thumb in entry.get("media_thumbnail") or []:
+        candidates.append(thumb.get("url"))
+    match = IMG_SRC.search(entry.get("summary") or "")
+    if match:
+        candidates.append(html.unescape(match.group(1)))
+    for url in candidates:
+        if isinstance(url, str) and url.startswith(("https://", "http://")):
+            return url
+    return ""
+
+
 APOSTROPHES = "'’‘`ʼ"   # "Trump's" and "Trumps" are the same word
 SYMBOLS_KEPT = set("#%&@°")      # symbols that change what a title means: C# is not C, 5% is not 5
 ARABIC_TATWEEL = "ـ"             # the stretching line in Arabic words: decoration only
@@ -437,6 +472,60 @@ def plain_preview(message_html):
     return html.unescape(re.sub(r"<[^>]+>", "", message_html))
 
 
+def visible_length(message_html):
+    """The length Telegram counts for a caption: UTF-16 units of the text the reader sees."""
+    return len(plain_preview(message_html).encode("utf-16-le")) // 2
+
+
+def cut_to(text, limit):
+    """Shorten text to at most limit characters; a cut text ends with three dots."""
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return ""
+    return shorten(text, limit - 3)
+
+
+def make_caption(title_en, desc_en, link, fully_translated):
+    """Return the photo caption (HTML) with at most CAPTION_LIMIT visible characters.
+
+    The description is shortened first, then the title. The link and the translation note stay whole.
+    Returns None when even the title-less caption with the link is too long.
+    """
+    message = format_message(title_en, desc_en, link, fully_translated)
+    if visible_length(message) <= CAPTION_LIMIT:
+        return message
+    frame = visible_length(format_message("", "", link, fully_translated))
+    room = CAPTION_LIMIT - frame  # characters left for the title and the description
+    while room >= 0:
+        title_cut = cut_to(title_en, room)
+        desc_cut = cut_to(desc_en, room - len(title_cut) - 1)  # 1 for the line break before the description
+        caption = format_message(title_cut, desc_cut, link, fully_translated)
+        if visible_length(caption) <= CAPTION_LIMIT:
+            return caption
+        room -= 1  # UTF-16 counting can be a little longer than the characters cut; try again shorter
+    return None
+
+
+def download_picture(url):
+    """Return (bytes, file name) for a picture link, or None when it cannot be used.
+
+    Only a JPEG or PNG of at most PHOTO_MAX_BYTES is used. A missing picture, a server error or another
+    type (for example an icon file) returns None, and the item is then sent as text.
+    """
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=HTTP_TIMEOUT)
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200:
+        return None
+    content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    file_name = PHOTO_FILE_NAMES.get(content_type)
+    if not file_name or not resp.content or len(resp.content) > PHOTO_MAX_BYTES:
+        return None
+    return resp.content, file_name
+
+
 # ---------- Telegram ----------
 
 class TelegramError(Exception):
@@ -450,10 +539,13 @@ class TelegramNetworkError(TelegramError):
     """
 
 
-def telegram_call(token, method, payload):
+def telegram_call(token, method, payload, files=None):
     url = TELEGRAM_API.format(token=token, method=method)
     try:
-        resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+        if files:
+            resp = requests.post(url, data=payload, files=files, timeout=HTTP_TIMEOUT)
+        else:
+            resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
     except requests.RequestException as exc:
         # Do not include the exception text: it can contain the request address with the token.
         raise TelegramNetworkError(f"network error ({type(exc).__name__})")
@@ -502,6 +594,16 @@ def send_text(token, chat_id, text, html_mode=False, reply_markup=None):
     telegram_call(token, "sendMessage", payload)
 
 
+def send_picture(token, chat_id, photo, caption):
+    """Send a picture (bytes, file name) with the caption under it. Raises TelegramError when Telegram refuses."""
+    content, file_name = photo
+    telegram_call(
+        token, "sendPhoto",
+        {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"},
+        files={"photo": (file_name, content)},
+    )
+
+
 def answer_callback(token, callback_id):
     """Stop the loading mark on a button. Telegram may refuse a late answer; the caller copes with that."""
     telegram_call(token, "answerCallbackQuery", {"callback_query_id": callback_id})
@@ -530,13 +632,36 @@ def sync_bot_commands(conn, token):
 
 # ---------- feed checks ----------
 
-def check_feed(conn, url, send, dry_run=False, problems=None, run_titles=None):
+def deliver_item(url, entry, title_en, desc_en, link, fully_translated, send, send_photo=None):
+    """Send one item. For a photo feed the picture goes first, with the text as its caption.
+
+    An item with no usable picture, or whose picture cannot be downloaded or is refused by Telegram,
+    is sent as the normal text, so no item is lost. Raises TelegramError when the text cannot be sent.
+    """
+    if send_photo is not None and url in PHOTO_FEEDS:
+        caption = make_caption(title_en, desc_en, link, fully_translated)
+        image = item_image_url(entry)
+        photo = download_picture(image) if (caption and image) else None
+        if photo is not None:
+            try:
+                send_photo(photo, caption)
+                return
+            except TelegramError as exc:
+                log.warning("The picture of an item from %s could not be sent (%s); sending the text instead.",
+                            url, exc)
+    send(format_message(title_en, desc_en, link, fully_translated))
+
+
+def check_feed(conn, url, send, dry_run=False, problems=None, run_titles=None, send_photo=None):
     """Send the new items of one feed. Returns the number of items sent (or that would be sent).
 
     An item whose English title matches an item already sent (from any feed, or earlier in this run)
     is not sent again; it is marked as seen so it is not looked at again. run_titles is the set of
     titles sent in the current run; pass the same set to every feed checked in one run (dry runs need it,
     because they save nothing).
+
+    For the feeds in PHOTO_FEEDS, send_photo(photo, caption) sends the picture with the text as caption
+    (see deliver_item). Dry runs never download or send pictures; they only say which items have one.
 
     When a send fails, the item is kept for the next run and "TelegramError" is added to problems (if given).
     """
@@ -582,13 +707,16 @@ def check_feed(conn, url, send, dry_run=False, problems=None, run_titles=None):
         message = format_message(title_en, desc_en, link, fully)
         if dry_run:
             print(plain_preview(message))
+            if url in PHOTO_FEEDS:
+                print("(Sent as a photo with this text as caption.)" if item_image_url(entry)
+                      else "(No picture in this item: sent as text.)")
             print("-" * 40)
             if title:
                 run_titles.add(title)
             sent += 1
             continue
         try:
-            send(message)
+            deliver_item(url, entry, title_en, desc_en, link, fully, send, send_photo)
         except TelegramError as exc:
             log.error("Could not send an item from %s: %s", url, exc)
             if problems is not None:
@@ -1158,6 +1286,7 @@ def run_check(conn, report):
         report["items_sent"] += check_feed(
             conn, url,
             send=lambda text: send_text(token, owner, text, html_mode=True),
+            send_photo=lambda photo, caption: send_picture(token, owner, photo, caption),
             problems=report["errors"],
             run_titles=run_titles,
         )

@@ -12,7 +12,7 @@
 2. **It reads what you sent** to the bot: button taps, commands (`/menu`, `/add`, `/edit`, `/delete`, `/list`, `/remove`, `/cancel`, `/help`), and the replies to a button step (a feed link or a new name).
 3. **It checks every active feed** (paused feeds are skipped) and finds the items it has not sent before.
 4. **It translates** each new title and short summary to English, using free services.
-5. **It sends each item** to your Telegram chat with the original link, then remembers it so it never repeats.
+5. **It sends each item** to your Telegram chat with the original link, then remembers it so it never repeats. For the comss and giveaway feeds, the item's picture is sent first with the text as its caption (long text is shortened, and the link is kept). If an item has no usable picture, or the picture cannot be downloaded or sent, the item is sent as plain text.
 
 ## ✨ Features
 

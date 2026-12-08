@@ -55,11 +55,14 @@ class FakeTelegram:
         self.webhook_url = ""  # empty means no web address is set (getUpdates works)
         self.webhook_error = ""  # Telegram's last delivery error for the web address, empty when none
         self.faults = {}  # method -> list of faults for its next calls: "timeout", "network", "503", "401"
+        self.uploads = []  # (method, files) for calls that upload a file, such as sendPhoto
 
-    def __call__(self, url, json=None, timeout=None):
+    def __call__(self, url, json=None, timeout=None, data=None, files=None):
         method = url.rsplit("/", 1)[-1]
-        payload = json or {}
+        payload = json if json is not None else (data or {})
         self.calls.append((method, payload))
+        if files:
+            self.uploads.append((method, files))
         resp = mock.Mock()
         queue = self.faults.get(method)
         if queue:
@@ -1244,6 +1247,288 @@ class DispatchTests(BotTestCase):
         self.assertEqual(self.tg.methods("answerCallbackQuery"), [])
         self.assertEqual(self.tg.methods("editMessageText"), [])
         self.assertEqual(self.tg.methods("sendMessage"), [])
+
+
+COMSS_URL = "https://miraxd-max.github.io/comss-free-feed/comss-club.xml"
+GIVEAWAY_URL = "http://feeds.feedburner.com/giveawayoftheday/feed"
+PHOTO_BYTES = b"\xff\xd8\xff\xe0 test picture bytes"
+
+
+def fixture_file_entries(name):
+    with open(os.path.join(HERE, "fixtures", name), "rb") as f:
+        return feedparser.parse(f.read()).entries
+
+
+def picture_entry(entry_id, title, summary="Short text about the item.", image=None, link=None):
+    entry = {"id": entry_id, "link": link or entry_id, "title": title, "summary": summary}
+    if image:
+        entry["enclosures"] = [{"href": image, "type": "image/jpeg"}]
+    return entry
+
+
+class PictureFeedTests(BotTestCase):
+    """The picture feeds send a photo with the text as caption; every other case falls back to text."""
+
+    def setUp(self):
+        super().setUp()
+        self.feeds = {}
+        self.downloads = []
+        patch = mock.patch.object(rss_bot, "download_picture", side_effect=self.fake_download)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_fetch(self, url):
+        self.fetched.append(url)
+        return fake_feed(self.feeds[url]) if url in self.feeds else None
+
+    def fake_download(self, url):
+        self.downloads.append(url)
+        return PHOTO_BYTES, "photo.jpg"
+
+    def subscribe(self, url, entries):
+        rss_bot.add_feed(self.conn, url)
+        self.feeds[url] = entries
+
+    def run_once(self):
+        report = rss_bot.new_report()
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}, clear=True):
+            rss_bot.run_check(self.conn, report)
+        self.now += rss_bot.FEED_MIN_INTERVAL + 1
+        return report
+
+    def photo_calls(self):
+        return [files for method, files in self.tg.uploads if method == "sendPhoto"]
+
+    def photo_payloads(self):
+        return self.tg.methods("sendPhoto")
+
+    def texts(self):
+        return [payload["text"] for payload in self.tg.methods("sendMessage")]
+
+    def test_comss_items_go_out_as_photos_with_caption(self):
+        self.subscribe(COMSS_URL, fixture_file_entries("comss_feed_sample.xml"))
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(self.photo_calls()), 3)
+        self.assertEqual(self.texts(), [])
+        self.assertEqual(len(self.downloads), 3)
+        self.assertEqual(self.photo_calls()[0]["photo"], ("photo.jpg", PHOTO_BYTES))
+        for payload in self.photo_payloads():
+            self.assertEqual(payload["parse_mode"], "HTML")
+            self.assertEqual(payload["chat_id"], OWNER)
+            self.assertIn("https://www.comss.ru/page.php?id=", payload["caption"])
+            self.assertLessEqual(rss_bot.visible_length(payload["caption"]), rss_bot.CAPTION_LIMIT)
+
+    def test_giveaway_items_go_out_as_photos_with_picture_from_description(self):
+        self.subscribe(GIVEAWAY_URL, fixture_file_entries("giveaway_feed_sample.xml"))
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(self.photo_calls()), 3)
+        self.assertEqual(self.texts(), [])
+        self.assertTrue(all(url.startswith("https://giveawayoftheday.com/wp-content/uploads/")
+                            for url in self.downloads))
+        self.assertTrue(all("https://www.giveawayoftheday.com/" in p["caption"] for p in self.photo_payloads()))
+
+    def test_item_without_picture_is_sent_as_text(self):
+        self.subscribe(COMSS_URL, [picture_entry("https://www.comss.ru/page.php?id=1", "No picture here")])
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.downloads, [])
+        self.assertEqual(self.photo_calls(), [])
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn("No picture here", self.texts()[0])
+
+    def test_picture_that_cannot_be_downloaded_is_sent_as_text_once(self):
+        self.subscribe(GIVEAWAY_URL, [picture_entry("https://www.giveawayoftheday.com/a/", "Free app",
+                                                    image="https://img.example/1.png")])
+        with mock.patch.object(rss_bot, "download_picture", return_value=None):
+            report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.photo_calls(), [])
+        self.assertEqual(len(self.texts()), 1)
+        self.run_once()
+        self.assertEqual(len(self.texts()), 1)  # remembered as sent, not sent again
+
+    def test_telegram_refusing_the_photo_sends_text(self):
+        self.tg.failing.add("sendPhoto")
+        self.subscribe(COMSS_URL, [picture_entry("https://www.comss.ru/page.php?id=2", "Refused picture",
+                                                 image="https://cdn.comss.ru/a.png")])
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(self.photo_payloads()), 1)  # the photo was tried first
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn("Refused picture", self.texts()[0])
+
+    def test_item_is_kept_when_photo_and_text_both_fail(self):
+        self.tg.failing.update({"sendPhoto", "sendMessage"})
+        self.subscribe(COMSS_URL, [picture_entry("https://www.comss.ru/page.php?id=3", "Kept item",
+                                                 image="https://cdn.comss.ru/b.png")])
+        report = self.run_once()
+        self.assertEqual(report["errors"], ["TelegramError"])
+        self.tg.failing.clear()
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(self.texts()), 1)  # delivered on the next run, once
+        self.assertIn("Kept item", self.texts()[0])
+
+    def test_other_feeds_are_unchanged(self):
+        self.subscribe(OTHER_URL, [picture_entry("https://example.org/1", "Other feed item",
+                                                 image="https://img.example.org/1.jpg")])
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.downloads, [])
+        self.assertEqual(self.photo_calls(), [])
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn("Other feed item", self.texts()[0])
+
+    def test_long_text_caption_is_cut_and_keeps_the_link(self):
+        link = "https://www.comss.ru/page.php?id=" + "a" * 560
+        entry = picture_entry(link, "Title " * 40, summary="Desc " * 100, image="https://cdn.comss.ru/c.png")
+        self.subscribe(COMSS_URL, [entry])
+        self.run_once()
+        self.assertEqual(len(self.photo_payloads()), 1)
+        caption = self.photo_payloads()[0]["caption"]
+        self.assertLessEqual(rss_bot.visible_length(caption), rss_bot.CAPTION_LIMIT)
+        self.assertIn("...", caption)
+        self.assertTrue(caption.endswith(link))
+        self.assertEqual(self.texts(), [])
+
+    def test_duplicate_title_across_the_two_picture_feeds_is_sent_once(self):
+        self.subscribe(COMSS_URL, [picture_entry("https://www.comss.ru/page.php?id=5", "Free Licence Tool",
+                                                 image="https://cdn.comss.ru/d.png")])
+        self.subscribe(GIVEAWAY_URL, [picture_entry("https://www.giveawayoftheday.com/tool/", "Free Licence Tool",
+                                                    image="https://img.example/2.png")])
+        self.run_once()
+        self.assertEqual(len(self.photo_payloads()), 1)
+        self.assertEqual(self.texts(), [])
+        self.run_once()
+        self.assertEqual(len(self.photo_payloads()), 1)
+
+    def test_second_run_sends_no_photo_again(self):
+        self.subscribe(COMSS_URL, fixture_file_entries("comss_feed_sample.xml"))
+        self.run_once()
+        self.assertEqual(len(self.photo_payloads()), 3)
+        self.run_once()
+        self.assertEqual(len(self.photo_payloads()), 3)
+
+    def test_dry_run_downloads_no_picture(self):
+        out = io.StringIO()
+        with mock.patch.object(rss_bot, "fetch_feed", return_value=fake_feed(fixture_file_entries("comss_feed_sample.xml"))), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(rss_bot.check_feed(self.conn, COMSS_URL, send=None, dry_run=True), 3)
+        self.assertEqual(self.downloads, [])
+        self.assertIn("Sent as a photo", out.getvalue())
+        self.assertEqual(rss_bot.sent_keys(self.conn, COMSS_URL), set())
+
+
+class CaptionTests(unittest.TestCase):
+    def test_short_message_is_the_normal_message(self):
+        message = rss_bot.format_message("Title", "Desc", "https://e.example/a", True)
+        self.assertEqual(rss_bot.make_caption("Title", "Desc", "https://e.example/a", True), message)
+
+    def test_long_caption_is_cut_within_limit_and_keeps_note_and_link(self):
+        link = "https://example.com/" + "x" * 700
+        caption = rss_bot.make_caption("Title word " * 30, "D" * 300, link, False)
+        self.assertLessEqual(rss_bot.visible_length(caption), rss_bot.CAPTION_LIMIT)
+        self.assertIn(link, caption)
+        self.assertIn("Translation not available", caption)
+        self.assertIn("...", caption)
+        self.assertNotIn("D" * 300, caption)
+
+    def test_caption_is_none_when_the_link_alone_is_too_long(self):
+        self.assertIsNone(rss_bot.make_caption("T", "D", "https://example.com/" + "x" * 1100, True))
+
+    def test_emoji_are_counted_the_way_telegram_counts_them(self):
+        caption = rss_bot.make_caption("\U0001F600" * 190, "D" * 300, "https://example.com/" + "y" * 500, True)
+        self.assertLessEqual(rss_bot.visible_length(caption), rss_bot.CAPTION_LIMIT)
+        self.assertIn("https://example.com/" + "y" * 500, caption)
+
+    def test_html_in_title_is_escaped_and_counted_as_text(self):
+        caption = rss_bot.make_caption("Tom & <Jerry> " * 30, "", "https://example.com/a", True)
+        self.assertIn("&amp;", caption)
+        self.assertLessEqual(rss_bot.visible_length(caption), rss_bot.CAPTION_LIMIT)
+
+
+class PictureLookupTests(unittest.TestCase):
+    def test_picture_is_found_in_each_place(self):
+        self.assertEqual(rss_bot.item_image_url(
+            {"enclosures": [{"href": "https://a.example/x.jpg", "type": "image/jpeg"}]}), "https://a.example/x.jpg")
+        self.assertEqual(rss_bot.item_image_url(
+            {"media_content": [{"url": "https://b.example/y.png", "medium": "image"}]}), "https://b.example/y.png")
+        self.assertEqual(rss_bot.item_image_url(
+            {"media_thumbnail": [{"url": "https://c.example/z.png"}]}), "https://c.example/z.png")
+        self.assertEqual(rss_bot.item_image_url(
+            {"summary": '<p>hi</p><img src="https://d.example/i.png?a=1&amp;b=2" /> text'}),
+            "https://d.example/i.png?a=1&b=2")
+
+    def test_no_picture_or_unusable_picture_gives_empty_text(self):
+        self.assertEqual(rss_bot.item_image_url({}), "")
+        self.assertEqual(rss_bot.item_image_url({"summary": "plain text"}), "")
+        self.assertEqual(rss_bot.item_image_url(
+            {"enclosures": [{"href": "https://e.example/x.mp3", "type": "audio/mpeg"}]}), "")
+        self.assertEqual(rss_bot.item_image_url(
+            {"enclosures": [{"href": "ftp://f.example/x.jpg", "type": "image/jpeg"}]}), "")
+
+    def test_fixture_items_all_have_a_picture(self):
+        for name in ("comss_feed_sample.xml", "giveaway_feed_sample.xml"):
+            entries = fixture_file_entries(name)
+            self.assertEqual(len(entries), 3)
+            self.assertTrue(all(rss_bot.item_image_url(e) for e in entries), name)
+
+
+class PictureDownloadTests(unittest.TestCase):
+    URL = "https://img.example/picture.jpg"
+
+    def response(self, content=b"\xff\xd8data", status=200, content_type="image/jpeg"):
+        resp = mock.Mock()
+        resp.status_code = status
+        resp.content = content
+        resp.headers = {"Content-Type": content_type}
+        return resp
+
+    def test_jpeg_and_png_are_used(self):
+        with mock.patch.object(rss_bot.requests, "get", return_value=self.response()):
+            self.assertEqual(rss_bot.download_picture(self.URL), (b"\xff\xd8data", "photo.jpg"))
+        with mock.patch.object(rss_bot.requests, "get",
+                               return_value=self.response(b"\x89PNG", content_type="image/png; charset=binary")):
+            self.assertEqual(rss_bot.download_picture(self.URL), (b"\x89PNG", "photo.png"))
+
+    def test_other_types_missing_or_failed_pictures_are_refused(self):
+        cases = [
+            self.response(content_type="image/x-icon"),
+            self.response(status=404),
+            self.response(status=503),
+            self.response(content=b""),
+        ]
+        for resp in cases:
+            with mock.patch.object(rss_bot.requests, "get", return_value=resp):
+                self.assertIsNone(rss_bot.download_picture(self.URL))
+
+    def test_too_large_picture_is_refused(self):
+        with mock.patch.object(rss_bot, "PHOTO_MAX_BYTES", 4), \
+                mock.patch.object(rss_bot.requests, "get", return_value=self.response(b"12345")):
+            self.assertIsNone(rss_bot.download_picture(self.URL))
+
+    def test_network_error_is_refused_quietly(self):
+        with mock.patch.object(rss_bot.requests, "get", side_effect=requests.ConnectionError("down")):
+            self.assertIsNone(rss_bot.download_picture(self.URL))
+
+
+class PictureUploadTests(unittest.TestCase):
+    def test_photo_is_uploaded_with_caption_and_html_mode(self):
+        tg = FakeTelegram()
+        with mock.patch.object(rss_bot.requests, "post", side_effect=tg):
+            rss_bot.send_picture(TOKEN, OWNER, (PHOTO_BYTES, "photo.jpg"), "<b>Title</b>\nhttps://e.example/a")
+        self.assertEqual(tg.calls, [("sendPhoto", {"chat_id": OWNER, "caption": "<b>Title</b>\nhttps://e.example/a",
+                                                   "parse_mode": "HTML"})])
+        self.assertEqual(tg.uploads, [("sendPhoto", {"photo": ("photo.jpg", PHOTO_BYTES)})])
+
+    def test_refused_photo_raises_telegram_error(self):
+        tg = FakeTelegram()
+        tg.failing.add("sendPhoto")
+        with mock.patch.object(rss_bot.requests, "post", side_effect=tg):
+            with self.assertRaises(rss_bot.TelegramError):
+                rss_bot.send_picture(TOKEN, OWNER, (PHOTO_BYTES, "photo.jpg"), "caption")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,36 @@
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:media="http://search.yahoo.com/mrss/" version="2.0">
+  <channel>
+    <title>COMSS free offers (newest first)</title>
+    <link>https://www.comss.ru/list.php?c=club</link>
+    <description>Free licences and offers listed on comss.ru. The first entry is today's free offer.</description>
+    <lastBuildDate>Tue, 08 Dec 2026 07:33:52 +0000</lastBuildDate>
+    <item>
+      <title>Ashampoo Privacy Inspector 2 – бесплатная лицензия. Контроль приватности в Windows</title>
+      <link>https://www.comss.ru/page.php?id=18682</link>
+      <description>Получите бесплатную лицензию программы Ashampoo Privacy Inspector 2 (пожизненная). Инструмент для контроля приватности в Windows. Анализирует активность, историю браузеров и DNS-кэш, показывает цифровые следы всех пользователей, позволяет удалять данные и безопасно стирать файлы, а также управлять настройками конфиденциальности</description>
+      <pubDate>Mon, 07 Dec 2026 00:00:00 +0000</pubDate>
+      <guid isPermaLink="false">comss-18682</guid>
+      <enclosure url="https://cdn.comss.ru/logo/Ashampoo-Privacy-Inspector-2.png?class=thumbnails" length="8832" type="image/jpeg" />
+      <media:content url="https://cdn.comss.ru/logo/Ashampoo-Privacy-Inspector-2.png?class=thumbnails" type="image/jpeg" medium="image" />
+    </item>
+<item>
+      <title>MiniTool Video Converter для Windows – бесплатная лицензия</title>
+      <link>https://www.comss.ru/page.php?id=16682</link>
+      <description>Получите бесплатную лицензию MiniTool Video Converter. Программа для Windows позволяет конвертировать видео и аудио, записывать экран и скачивать видео с YouTube. Без водяных знаков и ограничений на конвертацию, с поддержкой аппаратного ускорения</description>
+      <pubDate>Mon, 07 Dec 2026 00:00:00 +0000</pubDate>
+      <guid isPermaLink="false">comss-16682</guid>
+      <enclosure url="https://cdn.comss.ru/logo/MiniTool-Video-Converter.png?class=thumbnails" length="5575" type="image/jpeg" />
+      <media:content url="https://cdn.comss.ru/logo/MiniTool-Video-Converter.png?class=thumbnails" type="image/jpeg" medium="image" />
+    </item>
+<item>
+      <title>Glary Utilities Pro 6 – бесплатная лицензия на 1 год</title>
+      <link>https://www.comss.ru/page.php?id=5232</link>
+      <description>Получите бесплатную лицензию Glary Utilities Pro 6 на 1 год для 3 ПК. Больше 30 инструментов для обслуживания Windows: очистка диска и реестра, обслуживание 1-Кликом, автозапуск, удаление программ, стирание следов, восстановление и шифрование файлов, поиск дубликатов</description>
+      <pubDate>Mon, 07 Dec 2026 00:00:00 +0000</pubDate>
+      <guid isPermaLink="false">comss-5232</guid>
+      <enclosure url="https://cdn.comss.ru/logo/Glarysoft.png?class=thumbnails" length="6560" type="image/jpeg" />
+      <media:content url="https://cdn.comss.ru/logo/Glarysoft.png?class=thumbnails" type="image/jpeg" medium="image" />
+    </item>
+  </channel>
+</rss>
