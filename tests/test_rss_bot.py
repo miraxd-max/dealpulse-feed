@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -190,6 +191,112 @@ class CheckFeedTests(unittest.TestCase):
         self.sent.clear()
         # The item that failed is still unsent and goes out on the next run.
         self.assertEqual(self.run_check(self.entries), 1)
+
+
+class SentMemoryTests(unittest.TestCase):
+    """An item that was delivered is never delivered again: across runs, cache restores and remove/re-add."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "bot_data.db")
+        self.conn = rss_bot.open_db(self.path)
+        self.addCleanup(lambda: self.conn.close())
+        self.sent = []
+        self.patches = [
+            mock.patch.object(rss_bot, "SEND_PAUSE", 0),
+            mock.patch.object(rss_bot, "translate_to_english", identity_translate),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def reopen(self):
+        self.conn.close()
+        self.conn = rss_bot.open_db(self.path)
+
+    def check(self, entries):
+        with mock.patch.object(rss_bot, "fetch_feed", return_value=fake_feed(entries)):
+            return rss_bot.check_feed(self.conn, FEED_URL, self.sent.append)
+
+    def add_through_menu(self, entries):
+        with mock.patch.object(rss_bot, "fetch_feed", return_value=fake_feed(entries)):
+            return rss_bot.add_step(self.conn, OWNER, FEED_URL)
+
+    @staticmethod
+    def new_entry(n):
+        link = f"https://example.com/new-{n}"
+        return {"id": link, "title": f"New item {n}", "link": link, "summary": "Fresh."}
+
+    def test_item_sent_once_is_not_sent_again_after_a_restart(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        entries = fixture_entries()
+        self.assertEqual(self.check(entries), 5)
+        self.reopen()
+        self.sent.clear()
+        self.assertEqual(self.check(entries), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_sent_memory_survives_a_cache_restore(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        entries = fixture_entries()
+        self.assertEqual(self.check(entries), 5)
+        # The next run starts from a copy of the saved file, as the Actions cache does.
+        self.conn.close()
+        restored_dir = os.path.join(self.tmp.name, "restored")
+        os.makedirs(restored_dir)
+        restored_path = os.path.join(restored_dir, "bot_data.db")
+        shutil.copy(self.path, restored_path)
+        self.conn = rss_bot.open_db(restored_path)
+        self.sent.clear()
+        self.assertEqual(self.check(entries), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_only_a_genuinely_new_item_is_sent(self):
+        rss_bot.add_feed(self.conn, FEED_URL)
+        entries = fixture_entries()
+        self.check(entries)
+        self.reopen()
+        self.sent.clear()
+        self.assertEqual(self.check([self.new_entry(1)] + entries), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("New item 1", self.sent[0])
+        self.reopen()
+        self.sent.clear()
+        self.assertEqual(self.check([self.new_entry(1)] + entries), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_remove_then_add_again_does_not_resend(self):
+        entries = fixture_entries()
+        reply = self.add_through_menu(entries)
+        self.assertIn("Only items published from now on", reply.text)
+        self.assertEqual(self.check(entries), 0)
+        self.assertEqual(self.check([self.new_entry(1)] + entries), 1)
+        self.sent.clear()
+        before = rss_bot.sent_keys(self.conn, FEED_URL)
+        self.assertTrue(rss_bot.remove_feed(self.conn, FEED_URL))
+        self.assertEqual(rss_bot.sent_keys(self.conn, FEED_URL), before)
+        self.add_through_menu(entries)
+        self.assertEqual(self.check(entries), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_brand_new_feed_sends_no_old_items(self):
+        entries = fixture_entries()
+        reply = self.add_through_menu(entries)
+        self.assertIn("Saved", reply.text)
+        self.reopen()
+        self.assertEqual(self.check(entries), 0)
+        self.assertEqual(self.sent, [])
+        # Only an item published after the feed was added is sent.
+        self.assertEqual(self.check([self.new_entry(2)] + entries), 1)
+        self.assertIn("New item 2", self.sent[0])
+
+    def test_unreadable_feed_is_not_saved_and_seeds_nothing(self):
+        with mock.patch.object(rss_bot, "fetch_feed", return_value=None):
+            reply = rss_bot.add_step(self.conn, OWNER, FEED_URL)
+        self.assertNotIn("Saved", reply.text)
+        self.assertNotIn(FEED_URL, rss_bot.list_feeds(self.conn))
+        self.assertEqual(rss_bot.sent_keys(self.conn, FEED_URL), set())
 
 
 class MessageTests(unittest.TestCase):
@@ -409,7 +516,8 @@ class MenuFlowTests(BotTestCase):
         self.assertIn(f"dy:{token}", confirm)
         self.run_updates(tap_update(2, f"dy:{token}"))
         self.assertEqual(rss_bot.list_feeds(self.conn), [])
-        self.assertEqual(rss_bot.sent_keys(self.conn, FEED_URL), set())
+        # Deleting a feed keeps the record of what was already sent.
+        self.assertEqual(rss_bot.sent_keys(self.conn, FEED_URL), {"k1"})
 
     def test_delete_cancel_keeps_the_feed(self):
         rss_bot.add_feed(self.conn, FEED_URL)

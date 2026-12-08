@@ -46,7 +46,7 @@ MYMEMORY_URL = "https://api.mymemory.translated.net/get"
 HTTP_TIMEOUT = 20
 MAX_FEED_BYTES = 5 * 1024 * 1024
 MAX_NEW_PER_FEED = 10      # items sent per feed per run; the rest waits for the next run
-FIRST_CHECK_LIMIT = 5      # a newly added (or resumed) feed sends only its newest items at first
+FIRST_CHECK_LIMIT = 5      # a resumed feed sends at most this many unseen items at its first check
 TITLE_LIMIT = 200
 DESCRIPTION_LIMIT = 300
 SEND_PAUSE = 1.0           # seconds between messages, to stay well under Telegram's limits
@@ -132,9 +132,12 @@ def add_feed(conn, url):
 
 
 def remove_feed(conn, url):
-    """Return True when the feed was removed, False when it was not saved."""
+    """Return True when the feed was removed, False when it was not saved.
+
+    The "already sent" memory is kept on purpose: if the feed is added again later,
+    the items already delivered are not delivered a second time.
+    """
     cur = conn.execute("DELETE FROM feeds WHERE url = ?", (url,))
-    conn.execute("DELETE FROM sent_items WHERE feed_url = ?", (url,))
     conn.commit()
     return cur.rowcount == 1
 
@@ -161,6 +164,14 @@ def feed_last_checked(conn, url):
 def mark_checked(conn, url):
     conn.execute("UPDATE feeds SET last_checked = ? WHERE url = ?", (now_iso(), url))
     conn.commit()
+
+
+def mark_current_items_seen(conn, url, parsed):
+    """Mark every item the feed shows right now as already seen, so a brand-new feed sends only later items."""
+    for entry in parsed.entries:
+        key = item_key(entry)
+        if key:
+            mark_sent(conn, url, key)
 
 
 def sent_keys(conn, url):
@@ -661,15 +672,19 @@ def add_step(conn, chat_id, text):
         done, reply = False, plain(NOT_A_LINK, CANCEL_MARKUP)
     elif url in list_feeds(conn):
         done, reply = True, plain("This feed is already saved.", BACK_MARKUP)
-    elif fetch_feed(url) is None:
-        done, reply = False, plain(NOT_A_FEED, CANCEL_MARKUP)
     else:
-        add_feed(conn, url)
-        done = True
-        reply = screen(
-            f"Saved: {html.escape(url)}\nThe next check (within 10 minutes) will send its newest items.",
-            BACK_MARKUP,
-        )
+        parsed = fetch_feed(url)
+        if parsed is None:
+            done, reply = False, plain(NOT_A_FEED, CANCEL_MARKUP)
+        else:
+            # Items already on the feed are remembered as seen, so only items published from now on are sent.
+            mark_current_items_seen(conn, url, parsed)
+            add_feed(conn, url)
+            done = True
+            reply = screen(
+                f"Saved: {html.escape(url)}\nOnly items published from now on will be sent.",
+                BACK_MARKUP,
+            )
     if done:
         clear_flow(conn, chat_id)
     else:
@@ -790,7 +805,7 @@ def callback_reply(conn, chat_id, data):
             return gone_reply()
         url, _, paused = found
         set_feed_paused(conn, url, not paused)
-        note = ("Resumed. The next check sends the newest items." if paused
+        note = ("Resumed. The next check sends items that are new since the last check." if paused
                 else "Paused. This feed will not be checked until you resume it.")
         return feed_screen(conn, token, note)
     if action == "d":

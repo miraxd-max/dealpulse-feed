@@ -21,7 +21,7 @@
 - 🌍 **Automatic English translation** with free services, no account or key needed
 - 🔗 **Original link** under every item
 - 🧠 **No repeats**: a memory of sent items is kept between runs
-- 🆕 **Gentle start**: a new feed sends only its 5 newest items first
+- 🆕 **Only new items**: a newly added feed sends nothing from what it already shows; only items published after you add it are sent
 - 🚦 **Polite to websites**: checks robots.txt, and never bypasses logins, CAPTCHAs or bot blocks
 - 🔐 **Private**: only your chat gets replies, and the secrets stay in GitHub settings
 
@@ -33,7 +33,7 @@
    - `TELEGRAM_BOT_TOKEN`: the token from BotFather
    - `OWNER_CHAT_ID`: your chat ID from step 2
 4. **Run it once.** Open the **Actions** tab, choose **RSS check every 10 minutes**, then **Run workflow**. If the secrets are missing, the run is skipped and shows a warning.
-5. **Open the menu.** Open your bot in Telegram and press `/start` or type `/menu`. Then use the buttons, or send `/add` with an RSS link, for example `/add https://example.com/feed.xml`. The bot saves the feed only if it can read it now, and sends the newest items on the next run.
+5. **Open the menu.** Open your bot in Telegram and press `/start` or type `/menu`. Then use the buttons, or send `/add` with an RSS link, for example `/add https://example.com/feed.xml`. The bot saves the feed only if it can read it now, and sends only items published after you add it.
 
 ## 🤖 Menu and commands
 
@@ -59,7 +59,7 @@ A step that waits for your reply (a link or a new name) expires after 30 minutes
 
 - **Timing is approximate.** The check is scheduled every 10 minutes. GitHub can start scheduled runs a few minutes late, or much later when it is busy, so the gap between runs can be longer.
 - **Only what feeds publish.** The bot reads RSS and Atom feeds. It does not read ordinary web pages, and it sees only what a feed includes, which is often a short summary.
-- **The memory lives in the Actions cache**, in `state/bot_data.db`, not in the repository. GitHub removes caches that go unused for about 7 days. The regular runs keep it in use. If it is ever lost, add each feed again. A re-added feed sends its 5 newest items, so a few recent items may come again once.
+- **The memory lives in the Actions cache**, in `state/bot_data.db`, not in the repository. GitHub removes caches that go unused for about 7 days. The regular runs keep it in use. If it is ever lost, add each feed again. Adding a feed does not send the items it already shows, and removing a feed keeps the record of what was sent, so a re-added feed does not repeat old items.
 - **Old saved data still works.** An older database is updated automatically on the next run, and its feeds and memory are kept.
 - **Translation is free and unofficial.** Google's free endpoint is tried first and MyMemory second. If both fail, the item is sent in its original language with a note.
 - **Blocked or broken feeds are skipped.** If robots.txt does not allow a feed, or the site refuses or errors, that feed is skipped for this run and tried again next time.
