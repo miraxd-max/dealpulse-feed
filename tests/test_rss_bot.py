@@ -6,10 +6,12 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 import tempfile
 import types
 import unittest
+import zlib
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1266,6 +1268,21 @@ def picture_entry(entry_id, title, summary="Short text about the item.", image=N
     return entry
 
 
+def make_jpeg(width, height):
+    """Bytes of a small JPEG with the given size in its frame header (enough for the header check)."""
+    frame = struct.pack(">HBHHBBBB", 11, 8, height, width, 1, 1, 0x11, 0)
+    return b"\xff\xd8" + b"\xff\xc0" + frame + b"\xff\xd9"
+
+
+def make_png(width, height):
+    """Bytes of a small PNG with the given size in its header (enough for the header check)."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")) + chunk(b"IEND", b""))
+
+
 class PictureFeedTests(BotTestCase):
     """The picture feeds send a photo with the text as caption; every other case falls back to text."""
 
@@ -1273,9 +1290,19 @@ class PictureFeedTests(BotTestCase):
         super().setUp()
         self.feeds = {}
         self.downloads = []
+        self.pages = {}        # article page address -> HTML the fake page reader returns
+        self.page_fetches = []
         patch = mock.patch.object(rss_bot, "download_picture", side_effect=self.fake_download)
         patch.start()
         self.addCleanup(patch.stop)
+        # Article pages are never read for real: the fake returns the HTML given in self.pages, else nothing.
+        patch = mock.patch.object(rss_bot, "fetch_article_page", side_effect=self.fake_page)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_page(self, url):
+        self.page_fetches.append(url)
+        return self.pages.get(url)
 
     def fake_fetch(self, url):
         self.fetched.append(url)
@@ -1479,19 +1506,20 @@ class PictureLookupTests(unittest.TestCase):
 class PictureDownloadTests(unittest.TestCase):
     URL = "https://img.example/picture.jpg"
 
-    def response(self, content=b"\xff\xd8data", status=200, content_type="image/jpeg"):
+    def response(self, content=None, status=200, content_type="image/jpeg"):
         resp = mock.Mock()
         resp.status_code = status
-        resp.content = content
+        resp.content = make_jpeg(300, 200) if content is None else content
         resp.headers = {"Content-Type": content_type}
         return resp
 
     def test_jpeg_and_png_are_used(self):
         with mock.patch.object(rss_bot.requests, "get", return_value=self.response()):
-            self.assertEqual(rss_bot.download_picture(self.URL), (b"\xff\xd8data", "photo.jpg"))
+            self.assertEqual(rss_bot.download_picture(self.URL), (make_jpeg(300, 200), "photo.jpg"))
+        png = make_png(640, 480)
         with mock.patch.object(rss_bot.requests, "get",
-                               return_value=self.response(b"\x89PNG", content_type="image/png; charset=binary")):
-            self.assertEqual(rss_bot.download_picture(self.URL), (b"\x89PNG", "photo.png"))
+                               return_value=self.response(png, content_type="image/png; charset=binary")):
+            self.assertEqual(rss_bot.download_picture(self.URL), (png, "photo.png"))
 
     def test_other_types_missing_or_failed_pictures_are_refused(self):
         cases = [
@@ -1504,14 +1532,286 @@ class PictureDownloadTests(unittest.TestCase):
             with mock.patch.object(rss_bot.requests, "get", return_value=resp):
                 self.assertIsNone(rss_bot.download_picture(self.URL))
 
+    def test_bytes_that_are_not_really_the_declared_picture_are_refused(self):
+        cases = [
+            self.response(content=b"<html><body>Not a picture</body></html>"),       # a web page
+            self.response(content=make_png(300, 200)),                               # PNG bytes, JPEG type
+            self.response(content=make_jpeg(300, 200), content_type="image/png"),    # JPEG bytes, PNG type
+            self.response(content=b"\xff\xd8\xff\xe0 test picture bytes"),           # signature only, no size
+            self.response(content=make_png(300, 200)[:20], content_type="image/png"),  # cut short
+        ]
+        for resp in cases:
+            with mock.patch.object(rss_bot.requests, "get", return_value=resp):
+                self.assertIsNone(rss_bot.download_picture(self.URL))
+
     def test_too_large_picture_is_refused(self):
-        with mock.patch.object(rss_bot, "PHOTO_MAX_BYTES", 4), \
-                mock.patch.object(rss_bot.requests, "get", return_value=self.response(b"12345")):
+        with mock.patch.object(rss_bot, "PHOTO_MAX_BYTES", 40), \
+                mock.patch.object(rss_bot.requests, "get", return_value=self.response(make_png(300, 200))):
             self.assertIsNone(rss_bot.download_picture(self.URL))
+
+    def test_pictures_outside_telegram_photo_limits_are_refused(self):
+        cases = [
+            make_png(9000, 2000),          # width plus height over 10000
+            make_jpeg(3000, 100),          # longer side more than 20 times the shorter
+            make_png(0, 100),              # no width
+        ]
+        for content in cases:
+            with mock.patch.object(rss_bot.requests, "get",
+                                   return_value=self.response(content, content_type="image/png" if content[1:4] == b"PNG" else "image/jpeg")):
+                self.assertIsNone(rss_bot.download_picture(self.URL))
+        with mock.patch.object(rss_bot.requests, "get", return_value=self.response(make_jpeg(4000, 2000))):
+            self.assertIsNotNone(rss_bot.download_picture(self.URL))  # 6000 in total, ratio 2: allowed
 
     def test_network_error_is_refused_quietly(self):
         with mock.patch.object(rss_bot.requests, "get", side_effect=requests.ConnectionError("down")):
             self.assertIsNone(rss_bot.download_picture(self.URL))
+
+
+PAGE = "https://www.comss.ru/page.php?id=77"
+
+
+def page_html(head="", body=""):
+    return f"<!DOCTYPE html><html><head>{head}</head><body>{body}</body></html>"
+
+
+class PagePictureParsingTests(unittest.TestCase):
+    def test_og_image_comes_first_then_twitter_image(self):
+        page = page_html('<meta name="twitter:image" content="https://cdn.example/tw.jpg">'
+                         '<meta property="og:image" content="https://cdn.example/og.jpg">')
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page),
+                         ["https://cdn.example/og.jpg", "https://cdn.example/tw.jpg"])
+
+    def test_attribute_order_and_quote_style_do_not_matter(self):
+        page = page_html("<meta content='https://cdn.example/a.png' property='og:image'>"
+                         "<meta content=https://cdn.example/b.png name=twitter:image>")
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page),
+                         ["https://cdn.example/a.png", "https://cdn.example/b.png"])
+
+    def test_relative_and_protocol_relative_links_become_full_addresses(self):
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page_html('<meta property="og:image" content="/images/cover.jpg">')),
+                         ["https://www.comss.ru/images/cover.jpg"])
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page_html('<meta property="og:image" content="//cdn.example/x.jpg">')),
+                         ["https://cdn.example/x.jpg"])
+
+    def test_escaped_ampersand_in_link_is_unescaped(self):
+        page = page_html('<meta property="og:image" content="https://cdn.example/p.jpg?w=1&amp;h=2">')
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page), ["https://cdn.example/p.jpg?w=1&h=2"])
+
+    def test_non_web_links_are_ignored(self):
+        page = page_html('<meta property="og:image" content="javascript:alert(1)">'
+                         '<meta name="twitter:image" content="data:image/png;base64,AAAA">')
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page), [])
+
+    def test_body_picture_skips_logo_and_icon_and_takes_first_photo(self):
+        body = ('<img src="/static/logo-site.png" alt="Site">'
+                '<img class="site-icon" src="/static/icon.png">'
+                '<img src="/static/shield.svg">'
+                '<img src="/uploads/game-cover.jpg" alt="Game">'
+                '<img src="/uploads/second.jpg">')
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page_html(body=body)),
+                         ["https://www.comss.ru/uploads/game-cover.jpg"])
+
+    def test_lazy_loaded_body_picture_uses_the_real_address(self):
+        body = '<img src="/blank.gif" data-original="https://cdn.comss.ru/img/122026/main.png">'
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page_html(body=body)),
+                         ["https://cdn.comss.ru/img/122026/main.png"])
+
+    def test_body_is_the_article_block_when_there_is_one(self):
+        body = ('<header><img src="/hdr/banner.jpg"></header>'
+                '<article><p>Text</p><img src="/a/photo.jpg"></article>')
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page_html(body=body)), ["https://www.comss.ru/a/photo.jpg"])
+
+    def test_page_without_pictures_gives_nothing(self):
+        self.assertEqual(rss_bot.page_picture_urls(PAGE, page_html("<title>No pictures</title>", "<p>Text</p>")), [])
+
+
+class ArticlePictureTests(BotTestCase):
+    """The article page of a feed item without a usable picture: the real download and page checks, with the web faked."""
+
+    def setUp(self):
+        super().setUp()
+        self.web = {}          # address -> (status, content type, body); a status of None means the connection fails
+        self.requested = []
+        patch = mock.patch.object(rss_bot.requests, "get", side_effect=self.fake_get)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_get(self, url, headers=None, timeout=None):
+        self.requested.append(url)
+        status, content_type, body = self.web.get(url, (404, "text/plain", b""))
+        if status is None:
+            raise requests.ConnectionError("connection refused")
+        return types.SimpleNamespace(status_code=status, headers={"Content-Type": content_type},
+                                     content=body, text=body.decode("utf-8", "replace"))
+
+    def put_page(self, url, html):
+        self.web[url] = (200, "text/html; charset=utf-8", html.encode("utf-8"))
+
+    def put_image(self, url, body, content_type="image/jpeg"):
+        self.web[url] = (200, content_type, body)
+
+    def subscribe(self, url, entries):
+        rss_bot.add_feed(self.conn, url)
+        self.feeds = getattr(self, "feeds", {})
+        self.feeds[url] = entries
+
+    def fake_fetch(self, url):
+        self.fetched.append(url)
+        return fake_feed(self.feeds[url]) if url in getattr(self, "feeds", {}) else None
+
+    def run_once(self):
+        report = rss_bot.new_report()
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": TOKEN, "OWNER_CHAT_ID": OWNER}, clear=True):
+            rss_bot.run_check(self.conn, report)
+        self.now += rss_bot.FEED_MIN_INTERVAL + 1
+        return report
+
+    def sent_photos(self):
+        return [files["photo"] for method, files in self.tg.uploads if method == "sendPhoto"]
+
+    def texts(self):
+        return [payload["text"] for payload in self.tg.methods("sendMessage")]
+
+    def item(self, title, image=None, link=PAGE):
+        return picture_entry(link, title, image=image)
+
+    def test_feed_picture_is_used_and_the_article_is_not_read(self):
+        self.subscribe(COMSS_URL, [self.item("Feed picture", image="https://cdn.comss.ru/feed.jpg")])
+        jpeg = make_jpeg(300, 200)
+        self.put_image("https://cdn.comss.ru/feed.jpg", jpeg)
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/og.jpg">'))
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.sent_photos(), [("photo.jpg", jpeg)])
+        self.assertEqual(self.texts(), [])
+        self.assertNotIn(PAGE, self.requested)
+
+    def test_og_image_is_used_when_the_feed_has_no_picture(self):
+        self.subscribe(COMSS_URL, [self.item("Page picture")])
+        png = make_png(640, 480)
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/og.png">'))
+        self.put_image("https://cdn.comss.ru/og.png", png, "image/png")
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.sent_photos(), [("photo.png", png)])
+        self.assertEqual(self.texts(), [])
+        self.assertEqual(self.requested.count(PAGE), 1)
+
+    def test_twitter_image_is_used_when_og_image_fails(self):
+        self.subscribe(COMSS_URL, [self.item("Twitter picture")])
+        jpeg = make_jpeg(800, 450)
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/broken.jpg">'
+                                      '<meta name="twitter:image" content="https://cdn.comss.ru/tw.jpg">'))
+        self.web["https://cdn.comss.ru/broken.jpg"] = (500, "text/plain", b"error")
+        self.put_image("https://cdn.comss.ru/tw.jpg", jpeg)
+        self.run_once()
+        self.assertEqual(self.sent_photos(), [("photo.jpg", jpeg)])
+        self.assertEqual(self.texts(), [])
+
+    def test_first_article_picture_is_used_and_logo_is_skipped(self):
+        self.subscribe(COMSS_URL, [self.item("Body picture")])
+        jpeg = make_jpeg(500, 300)
+        self.put_page(PAGE, page_html(body='<article><img src="/logo.png"><img src="/img/shot.jpg"></article>'))
+        self.put_image("https://www.comss.ru/img/shot.jpg", jpeg)
+        self.run_once()
+        self.assertEqual(self.sent_photos(), [("photo.jpg", jpeg)])
+        self.assertNotIn("https://www.comss.ru/logo.png", self.requested)
+
+    def test_article_image_that_is_not_an_image_falls_back_to_text(self):
+        self.subscribe(COMSS_URL, [self.item("Not an image")])
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/og.jpg">'))
+        self.put_image("https://cdn.comss.ru/og.jpg", b"<html>Consent wall</html>", "text/html")
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.sent_photos(), [])
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn("Not an image", self.texts()[0])
+
+    def test_article_picture_that_fails_to_download_falls_back_to_text(self):
+        self.subscribe(COMSS_URL, [self.item("Download fails")])
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/down.jpg">'))
+        self.web["https://cdn.comss.ru/down.jpg"] = (None, "", b"")
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.sent_photos(), [])
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn("Download fails", self.texts()[0])
+
+    def test_picture_outside_telegram_limits_falls_back_to_text(self):
+        self.subscribe(COMSS_URL, [self.item("Too wide")])
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/wide.png">'))
+        self.put_image("https://cdn.comss.ru/wide.png", make_png(9000, 2000), "image/png")
+        self.run_once()
+        self.assertEqual(self.sent_photos(), [])
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_unusable_feed_picture_then_article_picture_is_used(self):
+        self.subscribe(COMSS_URL, [self.item("Feed page instead", image="https://cdn.comss.ru/feed.jpg")])
+        self.put_image("https://cdn.comss.ru/feed.jpg", b"<html>not a picture</html>", "text/html")
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/og.jpg">'))
+        jpeg = make_jpeg(400, 400)
+        self.put_image("https://cdn.comss.ru/og.jpg", jpeg)
+        self.run_once()
+        self.assertEqual(self.sent_photos(), [("photo.jpg", jpeg)])
+
+    def test_relative_article_picture_address_is_followed(self):
+        self.subscribe(COMSS_URL, [self.item("Relative")])
+        jpeg = make_jpeg(320, 240)
+        self.put_page(PAGE, page_html('<meta property="og:image" content="/images/cover.jpg">'))
+        self.put_image("https://www.comss.ru/images/cover.jpg", jpeg)
+        self.run_once()
+        self.assertEqual(self.sent_photos(), [("photo.jpg", jpeg)])
+        self.assertIn("https://www.comss.ru/images/cover.jpg", self.requested)
+
+    def test_robots_rules_stop_the_article_page_being_read(self):
+        self.subscribe(COMSS_URL, [self.item("Blocked page")])
+        self.web["https://www.comss.ru/robots.txt"] = (200, "text/plain", b"User-agent: *\nDisallow: /")
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/og.jpg">'))
+        self.run_once()
+        self.assertNotIn(PAGE, self.requested)
+        self.assertEqual(self.sent_photos(), [])
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_oversized_or_non_html_article_is_not_read(self):
+        self.subscribe(COMSS_URL, [self.item("Big page", link=PAGE)])
+        self.put_page(PAGE, page_html('<meta property="og:image" content="https://cdn.comss.ru/og.jpg">'))
+        with mock.patch.object(rss_bot, "MAX_PAGE_BYTES", 20):
+            self.run_once()
+        self.assertEqual(self.sent_photos(), [])
+        self.assertNotIn("https://cdn.comss.ru/og.jpg", self.requested)
+        self.subscribe(COMSS_URL, [self.item("PDF", link="https://www.comss.ru/file.php?id=9")])
+        self.web["https://www.comss.ru/file.php?id=9"] = (200, "application/pdf", b"%PDF-1.4")
+        self.run_once()
+        self.assertEqual(self.sent_photos(), [])
+        self.assertEqual(len(self.texts()), 2)
+
+    def test_article_with_only_an_icon_gives_text(self):
+        self.subscribe(COMSS_URL, [self.item("Only icons")])
+        self.put_page(PAGE, page_html(body='<img src="/static/logo.png"><img class="icon" src="/i/star.png">'))
+        self.run_once()
+        self.assertEqual(self.sent_photos(), [])
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_other_feeds_never_read_article_pages(self):
+        self.subscribe(OTHER_URL, [self.item("Other feed", link="https://example.org/story/1")])
+        self.put_page("https://example.org/story/1",
+                      page_html('<meta property="og:image" content="https://example.org/og.jpg">'))
+        self.put_image("https://example.org/og.jpg", make_jpeg(300, 200))
+        report = self.run_once()
+        self.assertEqual(report["errors"], [])
+        self.assertNotIn("https://example.org/story/1", self.requested)
+        self.assertNotIn("https://example.org/og.jpg", self.requested)
+        self.assertEqual(self.sent_photos(), [])
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_dry_run_reads_no_article_page(self):
+        entries = [self.item("Dry run item")]
+        out = io.StringIO()
+        with mock.patch.object(rss_bot, "fetch_feed", return_value=fake_feed(entries)), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(rss_bot.check_feed(self.conn, COMSS_URL, send=None, dry_run=True), 1)
+        self.assertEqual(self.requested, [])
+        self.assertIn("the article page is checked", out.getvalue())
 
 
 class PictureUploadTests(unittest.TestCase):

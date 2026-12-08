@@ -8,7 +8,9 @@ Each run does four things:
 3. Checks every active (not paused) saved feed and finds items that were not sent before.
 4. Translates the title and short description to English and sends them,
    with the original link under them. For the picture feeds (PHOTO_FEEDS) the picture is sent
-   first, with that text as its caption; without a usable picture the text is sent alone.
+   first, with that text as its caption. When the feed item has no picture, the article page is read
+   for its picture (og:image, twitter:image, then the first picture in the article body); without a
+   usable picture the text is sent alone.
 
 Usage:
   python rss_bot.py                          normal run (needs the two environment values)
@@ -24,6 +26,7 @@ import logging
 import os
 import re
 import sqlite3
+import struct
 import sys
 import time
 import unicodedata
@@ -47,6 +50,7 @@ MYMEMORY_URL = "https://api.mymemory.translated.net/get"
 
 HTTP_TIMEOUT = 20
 MAX_FEED_BYTES = 5 * 1024 * 1024
+MAX_PAGE_BYTES = 2 * 1024 * 1024  # an article page larger than this is not read for its picture
 MAX_NEW_PER_FEED = 10      # items sent per feed per run; the rest waits for the next run
 FIRST_CHECK_LIMIT = 5      # a resumed feed sends at most this many unseen items at its first check
 TITLE_LIMIT = 200
@@ -67,7 +71,9 @@ PHOTO_FEEDS = frozenset({
 })
 CAPTION_LIMIT = 1024       # Telegram allows 1024 characters in a photo caption
 PHOTO_MAX_BYTES = 10 * 1024 * 1024  # larger pictures are not sent; the item goes as text
-PHOTO_FILE_NAMES = {"image/jpeg": "photo.jpg", "image/png": "photo.png"}  # the picture types Telegram takes here
+PHOTO_MAX_SIDE_SUM = 10000          # Telegram: width plus height of a photo may not be more than this
+PHOTO_MAX_RATIO = 20                # Telegram: the longer side may not be more than this times the shorter
+PHOTO_FILE_NAMES = {"image/jpeg": "photo.jpg", "image/jpg": "photo.jpg", "image/png": "photo.png"}  # the types used
 
 log = logging.getLogger("rss_bot")
 
@@ -316,6 +322,108 @@ def item_image_url(entry):
     return ""
 
 
+META_TAG = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+ARTICLE_BODY = re.compile(r"<(article|main)\b[^>]*>(.*?)</\1\s*>", re.IGNORECASE | re.DOTALL)
+TAG_ATTRIBUTE = re.compile(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+PAGE_PICTURE_META = ("og:image", "twitter:image", "twitter:image:src")  # best first
+LAZY_IMAGE_ATTRIBUTES = ("data-src", "data-original", "data-lazy-src", "src")  # the real picture is often here
+ICON_WORDS = ("logo", "icon", "favicon", "avatar", "sprite", "emoji", "badge", "spinner")
+PAGE_HEADERS = {**HEADERS, "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"}
+
+
+def tag_attributes(tag):
+    """The attributes of one HTML tag: names in lowercase, values unescaped. The first of a repeated name wins."""
+    attrs = {}
+    for match in TAG_ATTRIBUTE.finditer(tag):
+        value = next(group for group in match.groups()[1:] if group is not None)
+        attrs.setdefault(match.group(1).lower(), html.unescape(value).strip())
+    return attrs
+
+
+def absolute_web_link(base, value):
+    """The link as a full http or https address (relative links are joined to the page), or "" when it is not one."""
+    if not value:
+        return ""
+    full = urllib.parse.urljoin(base, value.strip())
+    return full if full.startswith(("https://", "http://")) else ""
+
+
+def looks_like_icon(full_url, attrs):
+    """True for a small decoration: a logo, icon, avatar or vector/icon file. Judged by the address and the class and id."""
+    path = urllib.parse.urlsplit(full_url).path.lower()
+    if path.endswith((".svg", ".ico")):
+        return True
+    text = f"{path} {attrs.get('class', '')} {attrs.get('id', '')}".lower()
+    return any(word in text for word in ICON_WORDS)
+
+
+def page_picture_urls(page_url, page_html):
+    """Return the picture links of an article page, best first, without duplicates.
+
+    The og:image, then the twitter:image, then the first picture in the article body that is not an icon
+    or logo. The article body is the first article or main block, or the whole page when there is none.
+    Relative links are made full addresses using the page address.
+    """
+    found = {}
+    for tag in META_TAG.findall(page_html):
+        attrs = tag_attributes(tag)
+        name = (attrs.get("property") or attrs.get("name") or "").lower()
+        if name in PAGE_PICTURE_META and name not in found and attrs.get("content"):
+            found[name] = attrs["content"]
+    raw = [found[name] for name in PAGE_PICTURE_META if name in found]
+
+    block = ARTICLE_BODY.search(page_html)
+    body = block.group(2) if block else page_html
+    for tag in IMG_TAG.findall(body):
+        attrs = tag_attributes(tag)
+        chosen = ""
+        for attr in LAZY_IMAGE_ATTRIBUTES:
+            full = absolute_web_link(page_url, attrs.get(attr, ""))
+            if full and not looks_like_icon(full, attrs):
+                chosen = full
+                break
+        if chosen:
+            raw.append(chosen)
+            break
+
+    result = []
+    for value in raw:
+        full = absolute_web_link(page_url, value)
+        if full and full not in result:
+            result.append(full)
+    return result
+
+
+def fetch_article_page(url):
+    """Return the HTML of an article page, or None when it cannot be read now.
+
+    The same rules as for feeds apply: robots.txt must allow it, and the answer must be a page of at most
+    MAX_PAGE_BYTES. Nothing is stored.
+    """
+    if not robots_allows(url):
+        log.info("Article page not read (robots.txt does not allow it, or it could not be checked).")
+        return None
+    try:
+        resp = requests.get(url, headers=PAGE_HEADERS, timeout=HTTP_TIMEOUT)
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200 or len(resp.content) > MAX_PAGE_BYTES:
+        return None
+    content_type = resp.headers.get("Content-Type", "").lower()
+    if "html" not in content_type:
+        return None
+    return resp.text
+
+
+def article_picture_urls(link):
+    """The picture links found on the article page of an item (see page_picture_urls). Empty when none."""
+    if not link.startswith(("https://", "http://")):
+        return []
+    page_html = fetch_article_page(link)
+    return page_picture_urls(link, page_html) if page_html else []
+
+
 APOSTROPHES = "'’‘`ʼ"   # "Trump's" and "Trumps" are the same word
 SYMBOLS_KEPT = set("#%&@°")      # symbols that change what a title means: C# is not C, 5% is not 5
 ARABIC_TATWEEL = "ـ"             # the stretching line in Arabic words: decoration only
@@ -507,11 +615,65 @@ def make_caption(title_en, desc_en, link, fully_translated):
     return None
 
 
+def read_picture_header(content):
+    """Return (file name, width, height) when the bytes start like a JPEG or PNG with a readable size, else None.
+
+    This reads the file signature and the size from the header only; it does not decode the picture.
+    """
+    if content[:3] == b"\xff\xd8\xff":
+        return _jpeg_header(content)
+    if content[:8] == b"\x89PNG\r\n\x1a\n" and content[12:16] == b"IHDR" and len(content) >= 24:
+        width, height = struct.unpack(">II", content[16:24])
+        return "photo.png", width, height
+    return None
+
+
+def _jpeg_header(content):
+    """The size from the first frame header of a JPEG, or None when there is none."""
+    i = 2
+    while i + 4 <= len(content):
+        if content[i] != 0xFF:
+            return None
+        marker = content[i + 1]
+        if marker == 0xFF:          # fill byte before a marker
+            i += 1
+            continue
+        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:   # markers with no length
+            i += 2
+            continue
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):   # start-of-frame markers
+            if i + 9 > len(content):
+                return None
+            height, width = struct.unpack(">HH", content[i + 5:i + 9])
+            return "photo.jpg", width, height
+        (length,) = struct.unpack(">H", content[i + 2:i + 4])
+        i += 2 + length
+    return None
+
+
+def photo_is_usable(content, file_name):
+    """True when the bytes really are a JPEG or PNG of the declared type, and within Telegram's photo limits.
+
+    Telegram refuses a photo whose width plus height is more than 10000, or whose longer side is more than
+    20 times the shorter one.
+    """
+    header = read_picture_header(content)
+    if header is None:
+        return False
+    real_name, width, height = header
+    if real_name != file_name or width <= 0 or height <= 0:
+        return False
+    if width + height > PHOTO_MAX_SIDE_SUM:
+        return False
+    return max(width, height) <= PHOTO_MAX_RATIO * min(width, height)
+
+
 def download_picture(url):
     """Return (bytes, file name) for a picture link, or None when it cannot be used.
 
-    Only a JPEG or PNG of at most PHOTO_MAX_BYTES is used. A missing picture, a server error or another
-    type (for example an icon file) returns None, and the item is then sent as text.
+    Only a JPEG or PNG of at most PHOTO_MAX_BYTES is used, whose bytes really are that type and whose size
+    is within Telegram's photo limits. A missing picture, a server error, another type (for example an icon
+    file or a web page) or a picture that fails these checks returns None, and the next candidate is tried.
     """
     try:
         resp = requests.get(url, headers=HEADERS, timeout=HTTP_TIMEOUT)
@@ -521,9 +683,31 @@ def download_picture(url):
         return None
     content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
     file_name = PHOTO_FILE_NAMES.get(content_type)
-    if not file_name or not resp.content or len(resp.content) > PHOTO_MAX_BYTES:
+    content = resp.content
+    if not file_name or not content or len(content) > PHOTO_MAX_BYTES:
         return None
-    return resp.content, file_name
+    if not photo_is_usable(content, file_name):
+        return None
+    return content, file_name
+
+
+def find_photo(entry, link):
+    """Return (bytes, file name) of a usable picture for one item, or None.
+
+    The picture in the feed item is tried first. When the item has none, or it cannot be used, the article
+    page is read and its pictures are tried in turn (og:image, twitter:image, first article picture).
+    The article page is only read when needed.
+    """
+    feed_image = item_image_url(entry)
+    if feed_image:
+        photo = download_picture(feed_image)
+        if photo is not None:
+            return photo
+    for image in article_picture_urls(link):
+        photo = download_picture(image)
+        if photo is not None:
+            return photo
+    return None
 
 
 # ---------- Telegram ----------
@@ -635,13 +819,13 @@ def sync_bot_commands(conn, token):
 def deliver_item(url, entry, title_en, desc_en, link, fully_translated, send, send_photo=None):
     """Send one item. For a photo feed the picture goes first, with the text as its caption.
 
-    An item with no usable picture, or whose picture cannot be downloaded or is refused by Telegram,
-    is sent as the normal text, so no item is lost. Raises TelegramError when the text cannot be sent.
+    The picture comes from the feed item or, when there is none usable, from the article page (see find_photo).
+    An item with no usable picture, or whose picture is refused by Telegram, is sent as the normal text,
+    so no item is lost. Raises TelegramError when the text cannot be sent.
     """
     if send_photo is not None and url in PHOTO_FEEDS:
         caption = make_caption(title_en, desc_en, link, fully_translated)
-        image = item_image_url(entry)
-        photo = download_picture(image) if (caption and image) else None
+        photo = find_photo(entry, link) if caption else None
         if photo is not None:
             try:
                 send_photo(photo, caption)
@@ -661,7 +845,8 @@ def check_feed(conn, url, send, dry_run=False, problems=None, run_titles=None, s
     because they save nothing).
 
     For the feeds in PHOTO_FEEDS, send_photo(photo, caption) sends the picture with the text as caption
-    (see deliver_item). Dry runs never download or send pictures; they only say which items have one.
+    (see deliver_item). Dry runs never download or send pictures and never read article pages; they only
+    say which items have a picture in the feed.
 
     When a send fails, the item is kept for the next run and "TelegramError" is added to problems (if given).
     """
@@ -709,7 +894,7 @@ def check_feed(conn, url, send, dry_run=False, problems=None, run_titles=None, s
             print(plain_preview(message))
             if url in PHOTO_FEEDS:
                 print("(Sent as a photo with this text as caption.)" if item_image_url(entry)
-                      else "(No picture in this item: sent as text.)")
+                      else "(No picture in this item: the article page is checked for one when sent.)")
             print("-" * 40)
             if title:
                 run_titles.add(title)
