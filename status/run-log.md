@@ -4,7 +4,6 @@ One row per scheduled check, newest at the bottom. Times are UTC. The latest run
 
 | UTC time | Result | New items sent | Commands handled | Error | Run |
 |---|---|---|---|---|---|
-| 2026-12-07 13:58 | ok | 1 | 1 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/47836393453) |
 | 2026-12-07 15:04 | ok | 6 | 0 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/47849319450) |
 | 2026-12-07 16:15 | ok | 3 | 0 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/47864063307) |
 | 2026-12-07 17:24 | ok | 1 | 0 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/47878294122) |
@@ -198,3 +197,4 @@ One row per scheduled check, newest at the bottom. Times are UTC. The latest run
 | 2026-12-17 10:18 | ok | 1 | 0 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/50029760984) |
 | 2026-12-17 11:00 | ok | 1 | 0 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/50037291488) |
 | 2026-12-17 11:39 | ok | 0 | 0 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/50044191458) |
+| 2026-12-17 12:17 | ok | 0 | 0 | - | [open](https://github.com/miraxd-max/dealpulse-feed/actions/runs/50050847920) |
