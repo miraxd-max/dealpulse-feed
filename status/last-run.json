@@ -1,9 +1,9 @@
 {
   "result": "ok",
-  "items_sent": 3,
+  "items_sent": 0,
   "commands_handled": 0,
   "error": "",
   "warning": "",
-  "utc": "2026-12-22T08:04:10Z",
-  "run_url": "https://github.com/miraxd-max/dealpulse-feed/actions/runs/51006349532"
+  "utc": "2026-12-22T08:55:55Z",
+  "run_url": "https://github.com/miraxd-max/dealpulse-feed/actions/runs/51015960647"
 }
